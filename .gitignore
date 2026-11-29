@@ -1,0 +1,24 @@
+# 上游源码（CI 里由 prepare_dependencies.sh 拉取，不入库）
+upstream/
+
+# 构建产物
+build/
+*.xcarchive
+*.ipa
+DerivedData/
+
+# Xcode 生成工程（CI 里由 xcodegen 生成，不入库）
+IDARK.xcodeproj/
+
+# SPM 依赖
+Dependencies/
+.swiftpm/
+.build/
+
+# 系统
+.DS_Store
+*.swp
+
+# Python 缓存
+__pycache__/
+*.pyc
