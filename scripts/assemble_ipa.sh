@@ -251,8 +251,8 @@ if [ -f "$PROFILE_SRC" ] && ! grep -q 'case appearance, storage, osUpdateBlock' 
 fi
 # E) 关于页品牌归一。
 ABOUT_SRC="upstream/openSSS/AltStore/Shell/AboutViewController.swift"
-if [ -f "$ABOUT_SRC" ] && ! grep -q 'TreeNewBee Ⅱ' "$ABOUT_SRC"; then
-  echo "致命错误: 关于页未改成 TreeNewBee Ⅱ。" >&2
+if [ -f "$ABOUT_SRC" ] && ! grep -q 'IDARK Ⅱ' "$ABOUT_SRC"; then
+  echo "致命错误: 关于页未改成 IDARK Ⅱ。" >&2
   exit 1
 fi
 # F) 容器页标题去重（VC 不得再设 title="容器"）。
