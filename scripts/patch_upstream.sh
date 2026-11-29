@@ -1148,6 +1148,7 @@ PROFILE="$SSS/AltStore/Shell/ProfileViewController.swift"
 if [ -f "$PROFILE" ]; then
 python3 - "$PROFILE" <<'PY'
 import io
+import re
 import sys
 
 p = sys.argv[1]
@@ -1223,6 +1224,7 @@ THEME="$SSS/AltStore/Shell/ShellTheme.swift"
 if [ -f "$THEME" ]; then
 python3 - "$THEME" <<'PY'
 import io
+import re
 import sys
 
 p = sys.argv[1]
@@ -1293,6 +1295,7 @@ PROFILE_TOOLS="$SSS/AltStore/Shell/ProfileViewController.swift"
 if [ -f "$PROFILE_TOOLS" ]; then
 python3 - "$PROFILE_TOOLS" <<'PY'
 import io
+import re
 import sys
 
 p = sys.argv[1]
