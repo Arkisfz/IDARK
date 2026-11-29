@@ -68,7 +68,7 @@ jobs:
           "$HOME/.cargo/bin/rustc" --version
 
       - name: Prepare dependencies & generate project
-        run: ./scripts/prepare_dependencies.sh
+        run: bash ./scripts/prepare_dependencies.sh
 
       - name: Archive (no signing)
         id: archive
@@ -135,7 +135,7 @@ jobs:
 
       - name: Assemble unsigned IPA
         if: success()
-        run: ./scripts/assemble_ipa.sh
+        run: bash ./scripts/assemble_ipa.sh
 
       - name: Upload unsigned artifact
         if: success()

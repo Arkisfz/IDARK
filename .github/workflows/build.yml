@@ -83,7 +83,7 @@ jobs:
       - name: Prepare dependencies & generate project
         env:
           SPIKE: ${{ inputs.spike }}
-        run: ./scripts/prepare_dependencies.sh
+        run: bash ./scripts/prepare_dependencies.sh
 
       - name: Archive (no signing)
         id: archive
@@ -129,7 +129,7 @@ jobs:
           PY
 
       - name: Assemble unsigned IPA
-        run: ./scripts/assemble_ipa.sh
+        run: bash ./scripts/assemble_ipa.sh
 
       - name: Upload unsigned artifact
         uses: actions/upload-artifact@v4
@@ -164,7 +164,7 @@ jobs:
           CERT_P12_BASE64: ${{ secrets.SIGNING_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
           PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE }}
-        run: ./scripts/sign_ipa.sh
+        run: bash ./scripts/sign_ipa.sh
 
       - name: Upload signed IPA
         uses: actions/upload-artifact@v4
