@@ -59,12 +59,23 @@ jobs:
 
       - name: Install Rust toolchain (for IDevice location_simulation build)
         run: |
-          export RUSTUP_DIST_SERVER="https://mirrors.tuna.tsinghua.edu.cn/rustup"
-          export RUSTUP_UPDATE_ROOT="https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
-          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+          set -uo pipefail
+          try_install() {
+            export RUSTUP_DIST_SERVER="$1"
+            export RUSTUP_UPDATE_ROOT="$1/rustup"
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-all-errors --retry-delay 3 --max-time 300 https://sh.rustup.rs -o /tmp/rustup-init.sh || return 1
+            sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+          }
+          ok=1
+          for src in "https://mirrors.tuna.tsinghua.edu.cn/rustup" "https://mirrors.ustc.edu.cn/rust-static" "https://static.rust-lang.org"; do
+            echo "尝试 Rust 源：$src"
+            if try_install "$src"; then ok=0; break; fi
+            echo "该源失败，换下一个"
+            sleep 5
+          done
+          if [ "$ok" -ne 0 ]; then echo "所有 Rust 源都失败"; exit 1; fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" target add aarch64-apple-ios
+          "$HOME/.cargo/bin/rustup" target add aarch64-apple-ios || "$HOME/.cargo/bin/rustup" target add aarch64-apple-ios
           "$HOME/.cargo/bin/rustc" --version
 
       - name: Prepare dependencies & generate project
