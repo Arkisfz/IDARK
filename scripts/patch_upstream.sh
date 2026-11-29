@@ -1375,6 +1375,19 @@ rep('''        case .help:
             switch HelpRow(rawValue: indexPath.row)
             {
             case .guide:
+                cell.configure(''',
+    '''        case .tools:
+            break
+        case .help:
+            switch HelpRow(rawValue: indexPath.row)
+            {
+            case .guide:
+                cell.configure(''', 'tools 空分支（cellForRow 已提前返回）')
+
+rep('''        case .help:
+            switch HelpRow(rawValue: indexPath.row)
+            {
+            case .guide:
                 navigationController?.pushViewController(GuideViewController(), animated: true)''',
     '''        case .tools:
             if let toolRow = ToolRow(rawValue: indexPath.row)
