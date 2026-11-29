@@ -1,0 +1,180 @@
+# IDARK (TreeNewBee2 / IDARK) 构建流水线
+#
+# 关键决策：
+#   - 仓库必须是 PUBLIC —— GitHub 对 public repo 的 standard runners 免费且无限，
+#     macOS 15 Intel runner 不消耗 private repo 的分钟额度。
+#   - 用 macos-15-intel（4 核 / 14GB），不用 macos-15 (M1/7GB)：
+#     openSSS + LC 混合 Swift/MachO 项目内存吃紧，7GB 容易 OOM。
+#   - 签名密钥全部走 GitHub Secrets，绝不硬编码；签名步骤只在 tag/release 触发，
+#     PR 和 push 只做无签名 archive 验证（保护 secrets）。
+
+name: IDARK Build
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: "是否签名出正式 IPA（需要 Secrets）"
+        type: boolean
+        default: false
+      spike:
+        description: "打 Spike 自检包（App 内显示三问结果，无需 Mac 控制台）"
+        type: boolean
+        default: false
+  release:
+    types: [published]
+
+# 并发控制：同一分支只跑最新一次，省时间也省排队
+concurrency:
+  group: idark-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCHEME: IDARK-App
+  ARCHIVE_PATH: build/IDARK.xcarchive
+  DERIVED_DATA: build/DerivedData
+
+jobs:
+  build:
+    name: Archive (unsigned)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      # macos-15-intel 默认 Xcode 就是 16.4（项目所需版本），显式锁定避免漂移
+      - name: Select Xcode 16.4
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.4'
+
+      - name: Cache SPM packages
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ runner.os }}-${{ hashFiles('**/Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      # 工程由 xcodegen 描述，避免手点 pbxproj
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      # 自编译带 location_simulation 的 IDevice 需要 Rust 工具链（CI runner 不保证预装）。
+      # 用国内镜像避免runner偶发的 static.rust-lang.org TLS 抖动；macos-15-intel 是 x86_64 host。
+      - name: Install Rust toolchain (for IDevice location_simulation build)
+        run: |
+          export RUSTUP_DIST_SERVER="https://mirrors.tuna.tsinghua.edu.cn/rustup"
+          export RUSTUP_UPDATE_ROOT="https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" target add aarch64-apple-ios
+          "$HOME/.cargo/bin/rustc" --version
+
+      # 拉上游源码 → 自编译 IDevice(定位符号) → 打单包补丁 → OpenSSL → xcodegen generate
+      - name: Prepare dependencies & generate project
+        env:
+          SPIKE: ${{ inputs.spike }}
+        run: ./scripts/prepare_dependencies.sh
+
+      - name: Archive (no signing)
+        id: archive
+        # 不再用命令行覆盖 SWIFT_ACTIVE_COMPILATION_CONDITIONS / GCC_PREPROCESSOR_DEFINITIONS：
+        # 命令行设置是全局的，会覆盖每个 target 的 target 级设置，且 $(inherited) 只继承
+        # project 级——会冲掉 Widget 的 WIDGET_EXTENSION，导致 cannot find 'ThemeManager' 等。
+        # Spike 宏已在 prepare 阶段由 inject_spike.py 精确注入到 IDARK target。
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild archive \
+            -project IDARK.xcodeproj \
+            -scheme "$SCHEME" \
+            -archivePath "$ARCHIVE_PATH" \
+            -sdk iphoneos -arch arm64 \
+            -configuration Release \
+            -derivedDataPath "$DERIVED_DATA" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee build/xcodebuild-archive.log
+
+      # 公开仓库的匿名访客看不到 Actions 原始日志；把编译错误以 annotation 形式暴露出来，
+      # 这样无需 GitHub 登录也能通过 check-runs annotations API 读到具体失败行。
+      - name: Report archive errors
+        if: failure() && steps.archive.outcome == 'failure'
+        run: |
+          python3 - <<'PY'
+          import os, re
+          path = 'build/xcodebuild-archive.log'
+          lines = open(path, encoding='utf-8', errors='replace').read().splitlines() if os.path.exists(path) else []
+          picked = []
+          patterns = (r'error:', r'FAILED:', r'fatal error:', r'ld: ', r'note: ', r'Compiling ')
+          for line in lines:
+              if any(re.search(p, line) for p in patterns):
+                  picked.append(line.strip())
+          # 优先呈现 error，最多 30 条，避免 annotation 上限截断
+          picked = sorted(set(picked), key=lambda x: (0 if 'error:' in x else 1, x))[:30]
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              out.write('## Archive 编译错误摘要\n\n```\n')
+              out.write('\n'.join(picked) or '(没有匹配到错误行)')
+              out.write('\n```\n')
+          for line in picked[:20]:
+              msg = line.replace('%', '%25').replace('\r', ' ').replace('\n', ' ')
+              print(f'::error::{msg}')
+          PY
+
+      - name: Assemble unsigned IPA
+        run: ./scripts/assemble_ipa.sh
+
+      - name: Upload unsigned artifact
+        uses: actions/upload-artifact@v4
+        with:
+          # Spike 包与正式包分开命名，避免下载错
+          name: IDARK-${{ inputs.spike == true && 'spike' || 'unsigned' }}
+          path: build/*.ipa
+          retention-days: 14
+
+  sign:
+    name: Sign & Release
+    needs: build
+    # 只有 tag/release 或手动勾选 sign 才签名，避免 PR 触碰 secrets
+    # Spike 包不签名（用户自行侧载），且 artifact 名不同，故排除
+    if: >-
+      (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.sign))
+      && inputs.spike != true
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download unsigned IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: IDARK-unsigned
+          path: build/
+
+      - name: Import signing certificate
+        env:
+          CERT_P12_BASE64: ${{ secrets.SIGNING_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE }}
+        run: ./scripts/sign_ipa.sh
+
+      - name: Upload signed IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: IDARK-signed
+          path: build/*-signed.ipa
+          retention-days: 90
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/*-signed.ipa
