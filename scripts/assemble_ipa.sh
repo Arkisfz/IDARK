@@ -283,23 +283,19 @@ fi
 # 2) Tab 顺序：IDARK第一 / 侧载第三，应用页 Tab 改名，guest 退出回落观察器。
 SHELL_SRC="upstream/openSSS/AltStore/Shell/ShellTabBarController.swift"
 if [ -f "$SHELL_SRC" ]; then
-  grep -q 'viewControllers = \[containerNav, locationNavigationController, appsNavigationController, profileNavigationController\]' "$SHELL_SRC" \
-    || { echo "致命错误: Tab 顺序不是IDARK第一。" >&2; exit 1; }
-  grep -q 'title: "侧载"' "$SHELL_SRC" \
-    || { echo "致命错误: 应用 Tab 未改名侧载。" >&2; exit 1; }
+  grep -q 'viewControllers = \[containerNav, profileNavigationController\]' "$SHELL_SRC" \
+    || { echo "致命错误: Tab 结构不是「容器 / 我的」两项。" >&2; exit 1; }
   grep -q 'title: "容器"' "$SHELL_SRC" \
-    || { echo "致命错误: 容器 Tab 未改名容器。" >&2; exit 1; }
+    || { echo "致命错误: 容器 Tab 未命名容器。" >&2; exit 1; }
+  grep -q 'title: "我的"' "$SHELL_SRC" \
+    || { echo "致命错误: 第二 Tab 未命名「我的」。" >&2; exit 1; }
   grep -q 'tnbGuestDidExit' "$SHELL_SRC" \
-    || { echo "致命错误: guest 退出回落IDARK Tab 观察器缺失。" >&2; exit 1; }
+    || { echo "致命错误: guest 退出回落观察器缺失。" >&2; exit 1; }
 fi
-# 3) 品牌：应用页 / 支持入口 → IDARK Ⅱ。
+# 3) 品牌：应用页 → IDARK Ⅱ（支持入口已按设计移除，不再校验）。
 APPS_SRC="upstream/openSSS/AltStore/Shell/AppsViewController.swift"
 if [ -f "$APPS_SRC" ] && ! grep -q 'navigationItem.title = "IDARK"' "$APPS_SRC"; then
   echo "致命错误: 应用页大标题未改成 IDARK Ⅱ。" >&2
-  exit 1
-fi
-if [ -f "$PROFILE_SRC" ] && ! grep -q 'title: "支持 IDARK Ⅱ"' "$PROFILE_SRC"; then
-  echo "致命错误: 支持入口未改成 IDARK Ⅱ。" >&2
   exit 1
 fi
 # 4) 容器页：标题 inline（回顶部）+ 小组件图标改星标（与布局切换图标区分）。
