@@ -1155,28 +1155,41 @@ s = io.open(p, encoding='utf-8').read()
 orig = s
 changes = []
 
-# 1) HelpRow 枚举去掉 support
-old_enum = 'private enum HelpRow: Int, CaseIterable { case guide, community, support }'
-new_enum = 'private enum HelpRow: Int, CaseIterable { case guide, community }'
-if old_enum in s:
-    s = s.replace(old_enum, new_enum, 1)
+# 1) HelpRow 枚举去掉 support（B1g 已改文案，故只动枚举本身）
+if 'community, support }' in s:
+    s = s.replace('community, support }', 'community }', 1)
     changes.append('HelpRow 去 support')
 
-# 2) 单元格渲染分支
-old_cell = ('            case .support:\n'
-            '                cell.configure(\n'
-            '                    iconSystemName: "heart", iconTint: ShellTheme.supportRed,\n'
-            '                    title: NSLocalizedString("Support openSSS", comment: ""))\n')
-if old_cell in s:
-    s = s.replace(old_cell, '', 1)
-    changes.append('移除 support 行渲染')
+# 2) 删除所有 case .support 分支块（按结构删除，不依赖块内文案）
+def drop_case(src, name):
+    lines = src.split('\n')
+    out = []
+    i = 0
+    dropped = 0
+    while i < len(lines):
+        m = re.match(r'^(\s*)case \.' + name + r':\s*$', lines[i])
+        if m:
+            base = len(m.group(1))
+            i += 1
+            while i < len(lines):
+                ln = lines[i]
+                if ln.strip() == '':
+                    i += 1
+                    continue
+                ind = len(ln) - len(ln.lstrip())
+                if ind > base:
+                    i += 1
+                    continue
+                break
+            dropped += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    return '\n'.join(out), dropped
 
-# 3) 点击跳转分支
-old_push = ('            case .support:\n'
-            '                navigationController?.pushViewController(DonationViewController(), animated: true)\n')
-if old_push in s:
-    s = s.replace(old_push, '', 1)
-    changes.append('移除 support 跳转')
+s, n_case = drop_case(s, 'support')
+if n_case:
+    changes.append('移除 support 分支 x%d' % n_case)
 
 # 4) 分组标题去掉 Support 字样
 old_title = 'NSLocalizedString("Help & Support", comment: "")'
