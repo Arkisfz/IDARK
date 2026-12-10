@@ -1,0 +1,27 @@
+name: Build IPA Icon Name Editor
+
+on:
+  push:
+    branches:
+      - ipa-icon-name-editor-build
+    paths:
+      - '.github/workflows/build-ipa-icon-name-editor.yml'
+      - 'tools/IPAIconNameEditor/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ipa-icon-name-editor-build
+      - name: Build unsigned IPA
+        working-directory: tools/IPAIconNameEditor
+        run: sh scripts/build_ipa.sh
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPAIconNameEditor.ipa
+          path: tools/IPAIconNameEditor/IPAIconNameEditor.ipa
+          if-no-files-found: error
