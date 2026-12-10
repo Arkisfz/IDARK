@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import PhotosUI
 import UniformTypeIdentifiers
 import Compression
 
@@ -691,6 +692,47 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
+struct PhotoPicker: UIViewControllerRepresentable {
+    let onPick: (UIImage?) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.filter = .images
+        configuration.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onPick: (UIImage?) -> Void
+
+        init(onPick: @escaping (UIImage?) -> Void) {
+            self.onPick = onPick
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            guard let provider = results.first?.itemProvider,
+                  provider.canLoadObject(ofClass: UIImage.self) else {
+                onPick(nil)
+                return
+            }
+            provider.loadObject(ofClass: UIImage.self) { [onPick] object, _ in
+                DispatchQueue.main.async {
+                    onPick(object as? UIImage)
+                }
+            }
+        }
+    }
+}
+
 @MainActor
 final class EditorViewModel: ObservableObject {
     @Published var importedURL: URL?
@@ -750,12 +792,17 @@ final class EditorViewModel: ObservableObject {
                 errorMessage = "这张图片无法读取，请换 PNG 或 JPG。"
                 return
             }
-            icon = image
-            exportedURL = nil
-            status = "已选择新图标。"
+            setIcon(image)
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    func setIcon(_ image: UIImage) {
+        icon = image
+        exportedURL = nil
+        errorMessage = nil
+        status = "已选择新图标。"
     }
 
     func exportIPA() {
@@ -792,6 +839,7 @@ struct ContentView: View {
     @StateObject private var model = EditorViewModel()
     @State private var showingIPAImporter = false
     @State private var showingIconImporter = false
+    @State private var showingPhotoPicker = false
     @State private var shareItem: ShareItem?
 
     private var ipaTypes: [UTType] {
@@ -837,7 +885,10 @@ struct ContentView: View {
                                 .overlay(Text("图标").font(.caption).foregroundColor(.secondary))
                         }
                         VStack(alignment: .leading, spacing: 6) {
-                            Button(model.icon == nil ? "选择新图标" : "更换图标") {
+                            Button(model.icon == nil ? "从相册选择图标" : "从相册更换图标") {
+                                showingPhotoPicker = true
+                            }
+                            Button("从文件选择图标") {
                                 showingIconImporter = true
                             }
                             if model.icon != nil {
@@ -883,6 +934,14 @@ struct ContentView: View {
                     if let url = urls.first { model.importIcon(url) }
                 case .failure(let error):
                     model.errorMessage = error.localizedDescription
+                }
+            }
+            .sheet(isPresented: $showingPhotoPicker) {
+                PhotoPicker { image in
+                    showingPhotoPicker = false
+                    if let image {
+                        model.setIcon(image)
+                    }
                 }
             }
             .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
