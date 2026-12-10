@@ -25,15 +25,14 @@ jobs:
           name: IPAIconNameEditor.ipa
           path: tools/IPAIconNameEditor/IPAIconNameEditor.ipa
           if-no-files-found: error
-            build-xcode27:
-          runs-on: xcode-27
-          steps:
+
+# parallel job on xcode-27 runner
+      build-xcode27:
+      runs-on: xcode-27
+      steps:
       - uses: actions/checkout@v4
         with:
           ref: ipa-icon-name-editor-build
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '27.2'
       - name: Build unsigned IPA
         working-directory: tools/IPAIconNameEditor
         run: sh scripts/build_ipa.sh
