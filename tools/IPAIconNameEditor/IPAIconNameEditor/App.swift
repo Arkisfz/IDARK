@@ -733,6 +733,182 @@ struct PhotoPicker: UIViewControllerRepresentable {
     }
 }
 
+
+
+struct IconDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL?) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.png, .jpeg, .heic, .heif, .gif, .bmp, .tiff, .webP],
+            asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL?) -> Void
+
+        init(onPick: @escaping (URL?) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls.first)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onPick(nil)
+        }
+    }
+}
+
+struct CropImageItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+extension UIImage {
+    func normalizedOrientation() -> UIImage {
+        guard imageOrientation != .up else { return self }
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
+struct IconCropView: View {
+    let image: UIImage
+    let onCancel: () -> Void
+    let onConfirm: (UIImage) -> Void
+
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset = CGSize.zero
+    @State private var lastOffset = CGSize.zero
+
+    init(image: UIImage, onCancel: @escaping () -> Void, onConfirm: @escaping (UIImage) -> Void) {
+        self.image = image.normalizedOrientation()
+        self.onCancel = onCancel
+        self.onConfirm = onConfirm
+    }
+
+    private func baseScale(side: CGFloat) -> CGFloat {
+        max(side / image.size.width, side / image.size.height)
+    }
+
+    private func clampedOffset(_ value: CGSize, side: CGFloat) -> CGSize {
+        let displayedWidth = image.size.width * baseScale(side: side) * scale
+        let displayedHeight = image.size.height * baseScale(side: side) * scale
+        let maxX = max(0, (displayedWidth - side) / 2)
+        let maxY = max(0, (displayedHeight - side) / 2)
+        return CGSize(width: min(max(value.width, -maxX), maxX),
+                      height: min(max(value.height, -maxY), maxY))
+    }
+
+    private func croppedImage(side: CGFloat) -> UIImage {
+        let outputSide: CGFloat = 1024
+        let factor = outputSide / side
+        let totalScale = baseScale(side: side) * scale * factor
+        let drawSize = CGSize(width: image.size.width * totalScale,
+                              height: image.size.height * totalScale)
+        let origin = CGPoint(x: (outputSide - drawSize.width) / 2 + offset.width * factor,
+                             y: (outputSide - drawSize.height) / 2 + offset.height * factor)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: outputSide, height: outputSide))
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: origin, size: drawSize))
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let side = max(240, min(geometry.size.width - 24, geometry.size.height - 210))
+            let cropRect = CGRect(x: (geometry.size.width - side) / 2,
+                                  y: (geometry.size.height - side) / 2,
+                                  width: side, height: side)
+            let displayedWidth = image.size.width * baseScale(side: side) * scale
+            let displayedHeight = image.size.height * baseScale(side: side) * scale
+
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                Image(uiImage: image)
+                    .resizable()
+                    .frame(width: displayedWidth, height: displayedHeight)
+                    .position(x: geometry.size.width / 2 + offset.width,
+                              y: geometry.size.height / 2 + offset.height)
+
+                Path { path in
+                    path.addRect(CGRect(origin: .zero, size: geometry.size))
+                    path.addRect(cropRect)
+                }
+                .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
+                .allowsHitTesting(false)
+
+                Rectangle()
+                    .stroke(Color.white, lineWidth: 1)
+                    .frame(width: side, height: side)
+                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+                    .allowsHitTesting(false)
+
+                VStack {
+                    Text("调整图标")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .padding(.top, 18)
+                    Text("双指缩放，拖动选择区域")
+                        .font(.footnote)
+                        .foregroundColor(.white.opacity(0.75))
+                        .padding(.top, 4)
+                    Spacer()
+                    HStack {
+                        Button("取消") { onCancel() }
+                            .foregroundColor(.white)
+                        Spacer()
+                        Button("选取") { onConfirm(croppedImage(side: side)) }
+                            .foregroundColor(.white)
+                            .font(.headline)
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 24)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                SimultaneousGesture(
+                    DragGesture()
+                        .onChanged { value in
+                            offset = clampedOffset(
+                                CGSize(width: lastOffset.width + value.translation.width,
+                                       height: lastOffset.height + value.translation.height),
+                                side: side)
+                        }
+                        .onEnded { _ in lastOffset = offset },
+                    MagnificationGesture()
+                        .onChanged { value in
+                            scale = min(max(lastScale * value, 1), 5)
+                            offset = clampedOffset(offset, side: side)
+                        }
+                        .onEnded { _ in
+                            lastScale = scale
+                            lastOffset = offset
+                        }
+                )
+            )
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+}
+
 @MainActor
 final class EditorViewModel: ObservableObject {
     @Published var importedURL: URL?
@@ -740,6 +916,7 @@ final class EditorViewModel: ObservableObject {
     @Published var metadata: IPAMetadata?
     @Published var newName = ""
     @Published var icon: UIImage?
+    @Published var originalIcon: UIImage?
     @Published var exportedURL: URL?
     @Published var warnings: [String] = []
     @Published var status = "先导入一个 IPA。"
@@ -783,26 +960,35 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func importIcon(_ source: URL) {
+    func loadIcon(_ source: URL) -> UIImage? {
         do {
             let scoped = source.startAccessingSecurityScopedResource()
             defer { if scoped { source.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: source)
             guard let image = UIImage(data: data) else {
                 errorMessage = "这张图片无法读取，请换 PNG 或 JPG。"
-                return
+                return nil
             }
-            setIcon(image)
+            return image
         } catch {
             errorMessage = error.localizedDescription
+            return nil
         }
     }
 
-    func setIcon(_ image: UIImage) {
+    func setIcon(_ image: UIImage, original: UIImage) {
         icon = image
+        originalIcon = original
         exportedURL = nil
         errorMessage = nil
         status = "已选择新图标。"
+    }
+
+    func clearIcon() {
+        icon = nil
+        originalIcon = nil
+        exportedURL = nil
+        status = "已还原原图标。"
     }
 
     func exportIPA() {
@@ -840,6 +1026,7 @@ struct ContentView: View {
     @State private var showingIPAImporter = false
     @State private var showingIconImporter = false
     @State private var showingPhotoPicker = false
+    @State private var cropItem: CropImageItem?
     @State private var shareItem: ShareItem?
 
     private var ipaTypes: [UTType] {
@@ -891,10 +1078,15 @@ struct ContentView: View {
                             Button("从文件选择图标") {
                                 showingIconImporter = true
                             }
-                            if model.icon != nil {
-                                Button("不改图标", role: .destructive) { model.icon = nil }
+                            if let originalIcon = model.originalIcon {
+                                Button("调整裁剪") {
+                                    cropItem = CropImageItem(image: originalIcon)
+                                }
                             }
-                            Text("建议用正方形 PNG；非正方形会居中裁切。")
+                            if model.icon != nil {
+                                Button("还原图标", role: .destructive) { model.clearIcon() }
+                            }
+                            Text("选图后可双指缩放、拖动裁剪。")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
                     }
@@ -927,22 +1119,33 @@ struct ContentView: View {
                     model.errorMessage = error.localizedDescription
                 }
             }
-            .fileImporter(isPresented: $showingIconImporter, allowedContentTypes: [.image],
-                          allowsMultipleSelection: false) { result in
-                switch result {
-                case .success(let urls):
-                    if let url = urls.first { model.importIcon(url) }
-                case .failure(let error):
-                    model.errorMessage = error.localizedDescription
+            .sheet(isPresented: $showingIconImporter) {
+                IconDocumentPicker { url in
+                    showingIconImporter = false
+                    if let url, let image = model.loadIcon(url) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            cropItem = CropImageItem(image: image)
+                        }
+                    }
                 }
             }
             .sheet(isPresented: $showingPhotoPicker) {
                 PhotoPicker { image in
                     showingPhotoPicker = false
                     if let image {
-                        model.setIcon(image)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            cropItem = CropImageItem(image: image)
+                        }
                     }
                 }
+            }
+            .fullScreenCover(item: $cropItem) { item in
+                IconCropView(image: item.image, onCancel: {
+                    cropItem = nil
+                }, onConfirm: { cropped in
+                    model.setIcon(cropped, original: item.image)
+                    cropItem = nil
+                })
             }
             .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
             .alert("出错了", isPresented: Binding(
