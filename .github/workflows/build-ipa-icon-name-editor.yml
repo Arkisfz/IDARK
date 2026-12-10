@@ -12,7 +12,7 @@ on:
 jobs:
   build:
     runs-on: macos-26
-    steps:
+      steps:
       - uses: actions/checkout@v4
         with:
           ref: ipa-icon-name-editor-build
