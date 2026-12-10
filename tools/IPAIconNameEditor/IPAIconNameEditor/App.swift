@@ -246,6 +246,7 @@ final class ZipArchive {
         }
         if entry.method == 0 { return compressed }
         if entry.uncompressedSize == 0 { return Data() }
+        guard !compressed.isEmpty else { throw EditorError.message("解压失败：\(entry.name)") }
         var output = Data(count: Int(entry.uncompressedSize))
         let decoded: Int = output.withUnsafeMutableBytes { dst in
             compressed.withUnsafeBytes { src in
@@ -532,7 +533,7 @@ enum IPAEditor {
                 let regex = try NSRegularExpression(pattern: pattern)
                 result = regex.stringByReplacingMatches(
                     in: result, range: NSRange(result.startIndex..., in: result),
-                    withTemplate: "\"\(key)\" = \"\(escaped)\";")
+                    withTemplate: NSRegularExpression.escapedTemplate(for: "\"\(key)\" = \"\(escaped)\";"))
             }
             if result != text { return result.data(using: encoding) }
             throw EditorError.message("本地化名称文件无法可靠修改，已停止导出，避免假装成功。")
