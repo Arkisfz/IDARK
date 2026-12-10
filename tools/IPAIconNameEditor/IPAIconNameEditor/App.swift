@@ -735,6 +735,41 @@ struct PhotoPicker: UIViewControllerRepresentable {
 
 
 
+
+struct ExportDocumentPicker: UIViewControllerRepresentable {
+    let url: URL
+    let onFinish: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onFinish: onFinish)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        picker.delegate = context.coordinator
+        picker.shouldShowFileExtensions = true
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onFinish: (Bool) -> Void
+
+        init(onFinish: @escaping (Bool) -> Void) {
+            self.onFinish = onFinish
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onFinish(!urls.isEmpty)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onFinish(false)
+        }
+    }
+}
+
 struct IconDocumentPicker: UIViewControllerRepresentable {
     let onPick: (URL?) -> Void
 
@@ -991,7 +1026,7 @@ final class EditorViewModel: ObservableObject {
         status = "已还原原图标。"
     }
 
-    func exportIPA() {
+    func exportIPA(completion: @escaping (URL) -> Void) {
         guard let input = importedURL else { return }
         let name = newName
         let selectedIcon = icon
@@ -999,8 +1034,8 @@ final class EditorViewModel: ObservableObject {
         status = "正在生成修改后的 IPA…"
         Task {
             do {
-                let docs = try documentsDirectory()
-                let folder = docs.appendingPathComponent("Exports", isDirectory: true)
+                let folder = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("IPAIconNameEditorExports", isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let safeName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                     .components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>"))
@@ -1011,13 +1046,18 @@ final class EditorViewModel: ObservableObject {
                 }.value
                 exportedURL = output
                 warnings = report.warnings
-                status = "导出完成。文件在应用的 Documents/Exports 中，也可以点分享保存。"
+                completion(output)
+                status = "已生成，请选择保存到文件的位置。"
             } catch {
                 errorMessage = error.localizedDescription
                 status = "导出失败。"
             }
             isWorking = false
         }
+    }
+
+    func finishExport(saved: Bool) {
+        status = saved ? "已保存到你选择的位置。" : "已取消保存，生成的文件还在，可重新导出或分享。"
     }
 }
 
@@ -1028,6 +1068,7 @@ struct ContentView: View {
     @State private var showingPhotoPicker = false
     @State private var cropItem: CropImageItem?
     @State private var shareItem: ShareItem?
+    @State private var exportItem: ShareItem?
 
     private var ipaTypes: [UTType] {
         var types: [UTType] = [.zip, .data]
@@ -1093,14 +1134,17 @@ struct ContentView: View {
                 }
 
                 Section(header: Text("3. 导出")) {
-                    Button("生成修改后的 IPA") { model.exportIPA() }
+                    Button("导出并选择保存位置") {
+                        model.exportIPA { url in exportItem = ShareItem(url: url) }
+                    }
                         .disabled(model.importedURL == nil || model.isWorking ||
                                   model.newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if model.isWorking { ProgressView() }
                     Text(model.status).font(.footnote).foregroundColor(.secondary)
                     if let exported = model.exportedURL {
                         Text(exported.lastPathComponent).font(.footnote)
-                        Button("分享 / 保存导出文件") { shareItem = ShareItem(url: exported) }
+                        Button("重新选择保存位置") { exportItem = ShareItem(url: exported) }
+                        Button("分享导出文件") { shareItem = ShareItem(url: exported) }
                     }
                     ForEach(model.warnings, id: \.self) { warning in
                         Text(warning).font(.footnote).foregroundColor(.orange)
@@ -1146,6 +1190,12 @@ struct ContentView: View {
                     model.setIcon(cropped, original: item.image)
                     cropItem = nil
                 })
+            }
+            .sheet(item: $exportItem) { item in
+                ExportDocumentPicker(url: item.url) { saved in
+                    exportItem = nil
+                    model.finishExport(saved: saved)
+                }
             }
             .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
             .alert("出错了", isPresented: Binding(
