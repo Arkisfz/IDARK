@@ -1,0 +1,5 @@
+build/
+Payload/
+*.ipa
+IPAIconNameEditor/Icons/
+.DS_Store
