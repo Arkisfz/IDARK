@@ -1334,6 +1334,7 @@ final class EditorViewModel: ObservableObject {
     @Published var importedName = ""
     @Published var metadata: IPAMetadata?
     @Published var newName = ""
+    @Published var restoreName = false
     @Published var icon: UIImage?
     @Published var originalIcon: UIImage?
     @Published var packageIcon: UIImage?
@@ -1374,12 +1375,20 @@ final class EditorViewModel: ObservableObject {
                 metadata = result.1
                 packageIcon = result.1.iconData.flatMap { UIImage(data: $0) }
                 newName = result.1.displayName
+                restoreName = false
                 status = "已读取：\(result.1.displayName)"
             } catch {
                 errorMessage = error.localizedDescription
                 status = "导入失败。"
             }
             isWorking = false
+        }
+    }
+
+    func setRestoreName(_ restore: Bool) {
+        restoreName = restore
+        if restore, let metadata {
+            newName = metadata.displayName
         }
     }
 
@@ -1526,6 +1535,11 @@ struct ContentView: View {
                     TextField("新的应用显示名称", text: $model.newName)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
+                        .disabled(model.restoreName)
+                    Toggle("还原原名称", isOn: Binding(
+                        get: { model.restoreName },
+                        set: { model.setRestoreName($0) }))
+                        .disabled(model.metadata == nil)
                     HStack(spacing: 12) {
                         if let icon = model.icon ?? model.packageIcon {
                             Image(uiImage: icon)
