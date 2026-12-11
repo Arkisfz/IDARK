@@ -676,7 +676,7 @@ enum IPAEditor {
                 plist["CFBundleIcons~ipad"] = padIcons
                 plist.removeValue(forKey: "CFBundleIconFiles")
                 plist["CFBundleIconName"] = iconName
-                plist["CFBundleIconUsesAutomaticDarkModeVariant"] = true
+                plist.removeValue(forKey: "CFBundleIconUsesAutomaticDarkModeVariant")
                 for entry in archive.entries {
                     guard entry.name.hasPrefix(located.appPath), !entry.isDirectory else { continue }
                     let rest = String(entry.name.dropFirst(located.appPath.count))
