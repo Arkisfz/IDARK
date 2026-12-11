@@ -1058,7 +1058,7 @@ enum AssetsCarPatcher {
                   b.offset + b.length <= data.count else { return nil }
             return data.subdata(in: b.offset..<(b.offset + b.length))
         }
-        func treeEntries(_ name: String) -> [(key: Data, valueBlock: Int)] {
+        func treeEntries(_ name: String) -> [(key: Data, valueBlock: Int, keyBlock: Int)] {
             guard let varIndex = vars[name], let desc = block(varIndex), desc.count >= 21 else { return [] }
             let root = be32(desc, 8)
             let inline = desc[20] != 0
@@ -1072,7 +1072,7 @@ enum AssetsCarPatcher {
                 guard b.count >= 20 else { return [] }
                 node = be32(b, 12)
             }
-            var entries: [(Data, Int)] = []
+            var entries: [(Data, Int, Int)] = []
             var seen = Set<Int>()
             while node != 0, !seen.contains(node), guardCount < 20000 {
                 seen.insert(node); guardCount += 1
@@ -1091,7 +1091,7 @@ enum AssetsCarPatcher {
                     } else {
                         key = block(keyBlock) ?? Data()
                     }
-                    entries.append((key, valueBlock))
+                    entries.append((key, valueBlock, keyBlock))
                 }
                 node = forward
             }
@@ -1227,6 +1227,36 @@ enum AssetsCarPatcher {
         return payload
     }
 
+
+    private static func makeRecord(old: Data, raw: Data, bytesPerRow: Int,
+                                   pixelFormat: String, flags: UInt8) -> Data? {
+        let tlvLength = le32(old, 168)
+        guard old.count >= 184 + tlvLength else { return nil }
+        let oldPayload = old.subdata(in: (184 + tlvLength)..<old.count)
+        guard oldPayload.count >= 16,
+              String(data: oldPayload.prefix(4), encoding: .ascii) == "MLEC" else { return nil }
+        var header = oldPayload.prefix(16)
+        header[4] = flags
+        guard let payload = mlecPayload(raw: raw, pixels: 1024, bytesPerRow: bytesPerRow,
+                                        originalHeader: header) else { return nil }
+        var record = old.subdata(in: 0..<(184 + tlvLength))
+        record.replaceSubrange(24..<28, with: Data(pixelFormat.utf8))
+        // Update bytesPerRow TLV (0x3ef) when present.
+        var p = 184
+        while p + 8 <= 184 + tlvLength {
+            let tag = le32(record, p), length = le32(record, p + 4)
+            if tag == 0x3ef, length >= 4 {
+                var v = UInt32(bytesPerRow)
+                withUnsafeBytes(of: &v) { record.replaceSubrange((p + 8)..<(p + 12), with: $0) }
+            }
+            p += 8 + length
+        }
+        var length = UInt32(payload.count)
+        withUnsafeBytes(of: &length) { record.replaceSubrange(180..<184, with: $0) }
+        record.append(payload)
+        return record
+    }
+
     /// Returns patched catalog, or nil when this catalog shape is unsupported.
     static func patch(catalog: Data, iconName: String, light: UIImage, darkBGRA: Data) -> Data? {
         guard let bom = parseBOM(catalog),
@@ -1261,14 +1291,16 @@ enum AssetsCarPatcher {
 
         guard let lightBGRA = renderedBGRA(light, pixels: 1024, opaqueBackground: .white) else { return nil }
         let tinted = ga8(fromBGRA: darkBGRA)
-        let wanted: [Int: (raw: Data, bytesPerRow: Int, pixelFormat: String)] = [
-            appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA"),
-            appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA"),
-            appearances["ISAppearanceTintable"] ?? 10: (tinted, 2048, " 8AG")
+        let wanted: [Int: (raw: Data, bytesPerRow: Int, pixelFormat: String, flags: UInt8)] = [
+            appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA", 3),
+            appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA", 1),
+            appearances["ISAppearanceTintable"] ?? 10: (tinted, 2048, " 8AG", 1)
         ]
 
         var replacements: [Int: Data] = [:]
+        var appendedBlocks: [Data] = []
         var patchedAppearances = Set<Int>()
+        var anyRecords: [(key: Data, old: Data)] = []
         for entry in bom.treeEntries("RENDITIONS") {
             let key = entry.key
             guard key.count >= tokenCount * 2 else { continue }
@@ -1279,22 +1311,120 @@ enum AssetsCarPatcher {
                   String(data: old.prefix(4), encoding: .ascii) == "ISTC" else { continue }
             let width = le32(old, 12), height = le32(old, 16)
             let layout = le16(old, 36)
-            let pixelFormat = String(data: old.subdata(in: 24..<28), encoding: .ascii) ?? ""
-            guard width == 1024, height == 1024, layout == 12, pixelFormat == spec.pixelFormat else { continue }
-            let tlvLength = le32(old, 168)
-            guard 184 + tlvLength <= old.count else { continue }
-            let oldPayload = old.subdata(in: (184 + tlvLength)..<old.count)
-            guard oldPayload.count >= 16,
-                  String(data: oldPayload.prefix(4), encoding: .ascii) == "MLEC",
-                  let payload = mlecPayload(raw: spec.raw, pixels: 1024,
-                                            bytesPerRow: spec.bytesPerRow,
-                                            originalHeader: oldPayload) else { continue }
-            var record = old.subdata(in: 0..<(184 + tlvLength))
-            var length = UInt32(payload.count)
-            withUnsafeBytes(of: &length) { record.replaceSubrange(180..<184, with: $0) }
-            record.append(payload)
+            guard width == 1024, height == 1024, layout == 12,
+                  let record = makeRecord(old: old, raw: spec.raw, bytesPerRow: spec.bytesPerRow,
+                                          pixelFormat: spec.pixelFormat, flags: spec.flags) else { continue }
             replacements[entry.valueBlock] = record
             patchedAppearances.insert(appearance)
+            if appearance == (appearances["UIAppearanceAny"] ?? 0) {
+                anyRecords.append((key, old))
+            }
+        }
+
+        // Some catalogs ship only an Any icon and rely on automatic dark
+        // generation. Insert Dark/Tinted renditions cloned from Any.
+        let darkID = appearances["UIAppearanceDark"] ?? 1
+        let tintedID = appearances["ISAppearanceTintable"] ?? 10
+        if !patchedAppearances.contains(darkID), !anyRecords.isEmpty,
+           let renditionsVar = bom.vars["RENDITIONS"],
+           let renditionsDesc = bom.block(renditionsVar), renditionsDesc.count >= 21,
+           let appearanceVar = bom.vars["APPEARANCEKEYS"],
+           let appearanceDesc = bom.block(appearanceVar), appearanceDesc.count >= 21 {
+            let renditionsRoot = be32(renditionsDesc, 8)
+            let appearanceRoot = be32(appearanceDesc, 8)
+            if let renditionsNode = bom.block(renditionsRoot), renditionsNode.count >= 12,
+               let appearanceNode = bom.block(appearanceRoot), appearanceNode.count >= 12,
+               Int(renditionsNode.u16(at: 0).bigEndian) == 1, be32(renditionsNode, 4) == 0,
+               Int(appearanceNode.u16(at: 0).bigEndian) == 1, be32(appearanceNode, 4) == 0 {
+                let baseBlockCount = bom.blocks.count
+                func appendBlock(_ data: Data) -> Int {
+                    appendedBlocks.append(data)
+                    return baseBlockCount + appendedBlocks.count - 1
+                }
+                var newRenditionEntries: [(value: Int, key: Int)] = []
+                for (appearanceID, spec) in [(darkID, wanted[darkID]!), (tintedID, wanted[tintedID]!)] {
+                    for any in anyRecords {
+                        guard let record = makeRecord(old: any.old, raw: spec.raw,
+                                                      bytesPerRow: spec.bytesPerRow,
+                                                      pixelFormat: spec.pixelFormat,
+                                                      flags: spec.flags) else { continue }
+                        var newKey = any.key
+                        var v = UInt16(appearanceID)
+                        withUnsafeBytes(of: &v) {
+                            newKey.replaceSubrange((appearancePos * 2)..<(appearancePos * 2 + 2), with: $0)
+                        }
+                        let valueBlock = appendBlock(record)
+                        let keyBlock = appendBlock(newKey)
+                        newRenditionEntries.append((valueBlock, keyBlock))
+                    }
+                }
+                if !newRenditionEntries.isEmpty {
+                    let oldCount = Int(renditionsNode.u16(at: 2).bigEndian)
+                    let newCount = oldCount + newRenditionEntries.count
+                    if 12 + newCount * 8 <= renditionsNode.count {
+                        var node = renditionsNode
+                        var countBE = UInt16(newCount).bigEndian
+                        withUnsafeBytes(of: &countBE) { node.replaceSubrange(2..<4, with: $0) }
+                        for (i, item) in newRenditionEntries.enumerated() {
+                            let p = 12 + (oldCount + i) * 8
+                            var valueBE = UInt32(item.value).bigEndian
+                            var keyBE = UInt32(item.key).bigEndian
+                            withUnsafeBytes(of: &valueBE) { node.replaceSubrange(p..<(p + 4), with: $0) }
+                            withUnsafeBytes(of: &keyBE) { node.replaceSubrange((p + 4)..<(p + 8), with: $0) }
+                        }
+                        replacements[renditionsRoot] = node
+                        var desc = renditionsDesc
+                        var pathBE = UInt32(newCount).bigEndian
+                        withUnsafeBytes(of: &pathBE) { desc.replaceSubrange(16..<20, with: $0) }
+                        replacements[renditionsVar] = desc
+                        if let headerVar = bom.vars["CARHEADER"],
+                           let header = bom.block(headerVar), header.count >= 20 {
+                            var newHeader = header
+                            let total = le32(header, 16) + newRenditionEntries.count
+                            var totalLE = UInt32(total)
+                            withUnsafeBytes(of: &totalLE) { newHeader.replaceSubrange(16..<20, with: $0) }
+                            replacements[headerVar] = newHeader
+                        }
+                        patchedAppearances.insert(darkID)
+                        patchedAppearances.insert(tintedID)
+
+                        // Appearance keys, sorted by name.
+                        var appearanceEntries: [(name: String, value: Int, key: Int)] =
+                            bom.treeEntries("APPEARANCEKEYS").compactMap { entry in
+                                guard let name = String(data: entry.key, encoding: .utf8) else { return nil }
+                                return (name, entry.valueBlock, entry.keyBlock)
+                            }
+                        for (name, value) in [("UIAppearanceDark", darkID),
+                                              ("ISAppearanceTintable", tintedID)]
+                        where !appearanceEntries.contains(where: { $0.name == name }) {
+                            var valueData = Data(count: 2)
+                            var v = UInt16(value)
+                            withUnsafeBytes(of: &v) { valueData.replaceSubrange(0..<2, with: $0) }
+                            let valueBlock = appendBlock(valueData)
+                            let keyBlock = appendBlock(Data(name.utf8))
+                            appearanceEntries.append((name, valueBlock, keyBlock))
+                        }
+                        appearanceEntries.sort { $0.name < $1.name }
+                        if 12 + appearanceEntries.count * 8 <= appearanceNode.count {
+                            var node = appearanceNode
+                            var countBE = UInt16(appearanceEntries.count).bigEndian
+                            withUnsafeBytes(of: &countBE) { node.replaceSubrange(2..<4, with: $0) }
+                            for (i, item) in appearanceEntries.enumerated() {
+                                let p = 12 + i * 8
+                                var valueBE = UInt32(item.value).bigEndian
+                                var keyBE = UInt32(item.key).bigEndian
+                                withUnsafeBytes(of: &valueBE) { node.replaceSubrange(p..<(p + 4), with: $0) }
+                                withUnsafeBytes(of: &keyBE) { node.replaceSubrange((p + 4)..<(p + 8), with: $0) }
+                            }
+                            replacements[appearanceRoot] = node
+                            var desc = appearanceDesc
+                            var pathBE = UInt32(appearanceEntries.count).bigEndian
+                            withUnsafeBytes(of: &pathBE) { desc.replaceSubrange(16..<20, with: $0) }
+                            replacements[appearanceVar] = desc
+                        }
+                    }
+                }
+            }
         }
         // Require at least light + dark; tinted is best-effort.
         guard patchedAppearances.contains(appearances["UIAppearanceAny"] ?? 0),
@@ -1315,6 +1445,10 @@ enum AssetsCarPatcher {
             index.append((body.count, content.count))
             body.append(content)
         }
+        for content in appendedBlocks {
+            index.append((body.count, content.count))
+            body.append(content)
+        }
         let indexOffset = body.count
         var indexData = Data()
         appendBE32(index.count, to: &indexData)
@@ -1329,7 +1463,7 @@ enum AssetsCarPatcher {
             withUnsafeBytes(of: &v) { body.replaceSubrange(offset..<(offset + 4), with: $0) }
         }
         putBE32(1, at: 8)
-        putBE32(bom.blocks.count, at: 12)
+        putBE32(bom.blocks.count + appendedBlocks.count, at: 12)
         putBE32(indexOffset, at: 16)
         putBE32(indexData.count, at: 20)
         putBE32(varsOffset, at: 24)
