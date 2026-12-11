@@ -664,21 +664,29 @@ enum IPAEditor {
             let iconName = (plist["CFBundleIconName"] as? String)
                 ?? (oldPrimary?["CFBundleIconName"] as? String) ?? "AppIcon"
             var patchedCatalog = false
+            var transplantedCatalog = false
             if autoDark,
                let lightBGRA = AssetsCarPatcher.renderedBGRA(icon, pixels: 1024, opaqueBackground: .white) {
-                // Hand-edited target catalogs are rejected by IconServices;
-                // patch pixels into an actool-generated template catalog
-                // and transplant it whole (verified on device).
+                // Patch pixels into an actool-generated template catalog,
+                // then transplant only its AppIcon renditions into the
+                // target catalog so other target resources survive.
                 let darkBGRA = AssetsCarPatcher.darkAdaptedBGRA(fromLightBGRA: lightBGRA, pixels: 1024)
                 if let patched = AssetsCarPatcher.patch(catalog: TemplateCatalog.data, iconName: "AppIcon",
                                                         light: icon, darkBGRA: darkBGRA) {
                     let carName = located.appPath + "Assets.car"
-                    if archive.entries.contains(where: { $0.name == carName }) {
+                    if let carEntry = archive.entries.first(where: { $0.name == carName }),
+                       let targetCatalog = try? archive.readSmall(carEntry, limit: 128 * 1024 * 1024),
+                       let merged = AssetsCarPatcher.transplant(target: targetCatalog, template: patched) {
+                        replacements[carName] = merged
+                        patchedCatalog = true
+                        transplantedCatalog = true
+                    } else if archive.entries.contains(where: { $0.name == carName }) {
                         replacements[carName] = patched
+                        patchedCatalog = true
                     } else {
                         additions.append((carName, patched))
+                        patchedCatalog = true
                     }
-                    patchedCatalog = true
                 }
             }
             if patchedCatalog {
@@ -714,7 +722,9 @@ enum IPAEditor {
                         removals.insert(entry.name)
                     }
                 }
-                warnings.append("已自动生成深色图标并写入官方模板 Assets.car；原包目录里的其他命名资源会被替换。")
+                warnings.append(transplantedCatalog
+                    ? "已自动生成深色图标并移植进原包 Assets.car，原包其他资源已保留。"
+                    : "移植失败，已用官方模板整体替换 Assets.car；原包目录里的其他命名资源会被替换。")
             } else {
                 for (filename, pixels) in iconFiles {
                     additions.append((located.appPath + filename, try pngData(from: icon, pixels: pixels)))
@@ -1304,6 +1314,249 @@ enum AssetsCarPatcher {
         withUnsafeBytes(of: &length) { record.replaceSubrange(180..<184, with: $0) }
         record.append(payload)
         return record
+    }
+
+
+    private static func setBE16(_ data: inout Data, _ offset: Int, _ value: Int) {
+        var v = UInt16(value).bigEndian
+        withUnsafeBytes(of: &v) { data.replaceSubrange(offset..<(offset + 2), with: $0) }
+    }
+    private static func setBE32(_ data: inout Data, _ offset: Int, _ value: Int) {
+        var v = UInt32(value).bigEndian
+        withUnsafeBytes(of: &v) { data.replaceSubrange(offset..<(offset + 4), with: $0) }
+    }
+    private static func setLE16(_ data: inout Data, _ offset: Int, _ value: Int) {
+        var v = UInt16(value)
+        withUnsafeBytes(of: &v) { data.replaceSubrange(offset..<(offset + 2), with: $0) }
+    }
+    private static func setLE32(_ data: inout Data, _ offset: Int, _ value: Int) {
+        var v = UInt32(value)
+        withUnsafeBytes(of: &v) { data.replaceSubrange(offset..<(offset + 4), with: $0) }
+    }
+
+    private static func keyTokens(_ bom: BOM) -> [Int]? {
+        guard let idx = bom.vars["KEYFORMAT"], let kf = bom.block(idx), kf.count >= 12 else { return nil }
+        let n = le32(kf, 8)
+        guard n > 0, n < 64, kf.count >= 12 + n * 4 else { return nil }
+        return (0..<n).map { le32(kf, 12 + $0 * 4) }
+    }
+
+    private static func facet(_ bom: BOM, _ name: String) -> (identifier: Int, element: Int, part: Int)? {
+        for entry in bom.treeEntries("FACETKEYS") {
+            guard String(data: entry.key, encoding: .utf8) == name,
+                  let value = bom.block(entry.valueBlock), value.count >= 6 else { continue }
+            let pairs = le16(value, 4)
+            var attrs: [Int: Int] = [:]
+            for i in 0..<pairs {
+                let p = 6 + i * 4
+                guard p + 4 <= value.count else { break }
+                attrs[le16(value, p)] = le16(value, p + 2)
+            }
+            guard let id = attrs[17], let el = attrs[1], let part = attrs[2] else { return nil }
+            return (id, el, part)
+        }
+        return nil
+    }
+
+    private static func appearances(_ bom: BOM) -> [String: Int] {
+        var out: [String: Int] = [:]
+        for entry in bom.treeEntries("APPEARANCEKEYS") {
+            if let name = String(data: entry.key, encoding: .utf8),
+               let value = bom.block(entry.valueBlock), value.count >= 2 {
+                out[name] = le16(value, 0)
+            }
+        }
+        return out
+    }
+
+    private static func treeRoot(_ bom: BOM, _ name: String) -> (varIndex: Int, desc: Data, root: Int)? {
+        guard let idx = bom.vars[name], let desc = bom.block(idx), desc.count >= 21 else { return nil }
+        return (idx, desc, be32(desc, 8))
+    }
+
+    /// Transplant the template's AppIcon renditions (Any/Dark/Tinted) into
+    /// the target catalog, keeping every other target facet/rendition.
+    /// Mirrors light-dark-research/transplant.py (device-verified):
+    /// 16-byte block alignment, (0,0) free index slots, RENDITIONS leaf
+    /// inline keys (4-byte pad after the entry table, 18 bytes per key),
+    /// leaf length 4096 + key bytes, APPEARANCEKEYS descriptor tail copied
+    /// from the template, updated pathCounts and CARHEADER rendition count.
+    static func transplant(target: Data, template: Data) -> Data? {
+        guard let targetBOM = parseBOM(target), let tplBOM = parseBOM(template),
+              let tokens = keyTokens(targetBOM), tokens == keyTokens(tplBOM),
+              let appearancePos = tokens.firstIndex(of: 7),
+              let idiomPos = tokens.firstIndex(of: 15),
+              let identifierPos = tokens.firstIndex(of: 17),
+              let elementPos = tokens.firstIndex(of: 1),
+              let partPos = tokens.firstIndex(of: 2),
+              let targetFacet = facet(targetBOM, "AppIcon"),
+              let tplFacet = facet(tplBOM, "AppIcon"),
+              let renditionsTree = treeRoot(targetBOM, "RENDITIONS"),
+              let appearanceTree = treeRoot(tplBOM, "APPEARANCEKEYS"),
+              let targetAppearanceTree = treeRoot(targetBOM, "APPEARANCEKEYS"),
+              let tplAppearanceDesc = tplBOM.block(appearanceTree.varIndex),
+              tplAppearanceDesc.count >= 29 else { return nil }
+        let tplApps = appearances(tplBOM)
+        let anyID = appearances(targetBOM)["UIAppearanceAny"] ?? 0
+
+        // Template AppIcon bitmap renditions (layout 12, 1024x1024).
+        var tplIcons: [(appearance: Int, idiom: Int, key: Data, value: Data)] = []
+        for entry in tplBOM.treeEntries("RENDITIONS") {
+            guard entry.key.count >= 18,
+                  le16(entry.key, identifierPos * 2) == tplFacet.identifier,
+                  le16(entry.key, partPos * 2) == tplFacet.part,
+                  let old = tplBOM.block(entry.valueBlock), old.count >= 40,
+                  String(data: old.prefix(4), encoding: .ascii) == "ISTC",
+                  le32(old, 12) == 1024, le32(old, 16) == 1024, le16(old, 36) == 12 else { continue }
+            tplIcons.append((le16(entry.key, appearancePos * 2), le16(entry.key, idiomPos * 2),
+                             entry.key, old))
+        }
+        let tplAny = tplIcons.filter { $0.appearance == (tplApps["UIAppearanceAny"] ?? 0) }
+        let tplDark = tplIcons.filter { $0.appearance == (tplApps["UIAppearanceDark"] ?? 1) }
+        guard tplAny.count >= 2, tplDark.count >= 2, tplIcons.count >= 4 else { return nil }
+
+        let targetEntries = targetBOM.treeEntries("RENDITIONS")
+        var oldAny: [Int: (keyBlock: Int, valueBlock: Int)] = [:]
+        var kept: [(key: Data, valueBlock: Int, keyBlock: Int)] = []
+        for entry in targetEntries {
+            guard entry.key.count >= 18 else { continue }
+            if le16(entry.key, identifierPos * 2) == targetFacet.identifier,
+               le16(entry.key, partPos * 2) == targetFacet.part {
+                if le16(entry.key, appearancePos * 2) == anyID {
+                    oldAny[le16(entry.key, idiomPos * 2)] = (entry.keyBlock, entry.valueBlock)
+                }
+                continue // drop all old AppIcon bitmap renditions; stubs (part 218) stay
+            }
+            kept.append((entry.key, entry.valueBlock, entry.keyBlock))
+        }
+        guard oldAny.count >= 1 else { return nil }
+
+        // Mutable target blocks, keyed by block id.
+        var blocks: [Int: Data] = [:]
+        for i in targetBOM.blocks.indices {
+            let info = targetBOM.blocks[i]
+            if info.length == 0 || info.offset == 0xFFFF_FFFF { continue }
+            guard let data = targetBOM.block(i) else { return nil }
+            blocks[i] = data
+        }
+        var nextID = (blocks.keys.max() ?? 0) + 1
+        func alloc(_ data: Data) -> Int {
+            let id = nextID
+            nextID += 1
+            blocks[id] = data
+            return id
+        }
+
+        var newRends: [(key: Data, valueBlock: Int, keyBlock: Int)] = kept
+        for icon in tplIcons {
+            var key = icon.key
+            setLE16(&key, identifierPos * 2, targetFacet.identifier)
+            setLE16(&key, elementPos * 2, targetFacet.element)
+            setLE16(&key, partPos * 2, targetFacet.part)
+            guard key.count == 18 else { return nil }
+            let keyBlock: Int, valueBlock: Int
+            if icon.appearance == (tplApps["UIAppearanceAny"] ?? 0),
+               let reused = oldAny[icon.idiom] {
+                keyBlock = reused.keyBlock; valueBlock = reused.valueBlock
+                blocks[keyBlock] = key; blocks[valueBlock] = icon.value
+            } else {
+                valueBlock = alloc(icon.value)
+                keyBlock = alloc(key)
+            }
+            newRends.append((key, valueBlock, keyBlock))
+        }
+        newRends.sort { $0.key.lexicographicallyPrecedes($1.key) }
+
+        // RENDITIONS leaf: single leaf only, with inline keys.
+        guard let rendNode = targetBOM.block(renditionsTree.root), rendNode.count >= 12,
+              Int(rendNode.u16(at: 0).bigEndian) == 1, be32(rendNode, 4) == 0 else { return nil }
+        var leaf = Data(count: 4096 + newRends.count * 18)
+        setBE16(&leaf, 0, 1)
+        setBE16(&leaf, 2, newRends.count)
+        for (i, item) in newRends.enumerated() {
+            setBE32(&leaf, 12 + i * 8, item.valueBlock)
+            setBE32(&leaf, 12 + i * 8 + 4, item.keyBlock)
+            let keyOffset = 12 + newRends.count * 8 + 4 + i * 18
+            leaf.replaceSubrange(keyOffset..<(keyOffset + 18), with: item.key)
+        }
+        blocks[renditionsTree.root] = leaf
+        var rendDesc = renditionsTree.desc
+        setBE32(&rendDesc, 16, newRends.count)
+        blocks[renditionsTree.varIndex] = rendDesc
+
+        // APPEARANCEKEYS: add Dark/Tinted from the template when missing.
+        var appEntries: [(name: Data, valueBlock: Int, keyBlock: Int)] =
+            targetBOM.treeEntries("APPEARANCEKEYS").map { ($0.key, $0.valueBlock, $0.keyBlock) }
+        let tplAppEntries = tplBOM.treeEntries("APPEARANCEKEYS")
+        for name in ["UIAppearanceDark", "ISAppearanceTintable"] {
+            guard !appEntries.contains(where: { String(data: $0.name, encoding: .utf8) == name }) else { continue }
+            guard let tplEntry = tplAppEntries.first(where: { String(data: $0.key, encoding: .utf8) == name }),
+                  let keyData = tplBOM.block(tplEntry.keyBlock),
+                  let valueData = tplBOM.block(tplEntry.valueBlock) else { return nil }
+            let valueBlock = alloc(valueData)
+            let keyBlock = alloc(keyData)
+            appEntries.append((tplEntry.key, valueBlock, keyBlock))
+        }
+        appEntries.sort { $0.name.lexicographicallyPrecedes($1.name) }
+        guard let appNode = targetBOM.block(targetAppearanceTree.root), appNode.count >= 12,
+              Int(appNode.u16(at: 0).bigEndian) == 1, be32(appNode, 4) == 0 else { return nil }
+        var aleaf = Data(count: 4096)
+        setBE16(&aleaf, 0, 1)
+        setBE16(&aleaf, 2, appEntries.count)
+        for (i, item) in appEntries.enumerated() {
+            setBE32(&aleaf, 12 + i * 8, item.valueBlock)
+            setBE32(&aleaf, 12 + i * 8 + 4, item.keyBlock)
+        }
+        blocks[targetAppearanceTree.root] = aleaf
+        var appDesc = targetAppearanceTree.desc
+        setBE32(&appDesc, 16, appEntries.count)
+        appDesc.replaceSubrange(20..<29, with: tplAppearanceDesc.subdata(in: 20..<29))
+        blocks[targetAppearanceTree.varIndex] = appDesc
+
+        // CARHEADER rendition count (LE at offset 16).
+        if let headerVar = targetBOM.vars["CARHEADER"],
+           let header = targetBOM.block(headerVar), header.count >= 20 {
+            var newHeader = header
+            let total = le32(header, 16) - targetEntries.count + newRends.count
+            setLE32(&newHeader, 16, total)
+            blocks[headerVar] = newHeader
+        }
+
+        // Rebuild BOM: header(512) + blocks in id order, each padded to
+        // 16 bytes; vars; index (count + entries + 20-byte zero trailer).
+        let indexCount = targetBOM.blocks.count
+        var body = Data(count: 512)
+        body.replaceSubrange(0..<8, with: Data("BOMStore".utf8))
+        var index: [(Int, Int)] = []
+        for i in 0..<indexCount {
+            guard let content = blocks[i], !content.isEmpty else { index.append((0, 0)); continue }
+            index.append((body.count, content.count))
+            body.append(content)
+            let pad = (16 - content.count % 16) % 16
+            if pad > 0 { body.append(Data(count: pad)) }
+        }
+        let varsOffset = body.count
+        body.append(targetBOM.varsData)
+        let varsPad = (16 - targetBOM.varsData.count % 16) % 16
+        if varsPad > 0 { body.append(Data(count: varsPad)) }
+        let indexOffset = body.count
+        var indexData = Data()
+        appendBE32(index.count, to: &indexData)
+        for item in index { appendBE32(item.0, to: &indexData); appendBE32(item.1, to: &indexData) }
+        indexData.append(Data(count: 20))
+        body.append(indexData)
+        let highestUsed = blocks.filter { !$0.value.isEmpty }.keys.max() ?? 0
+        func putBE32(_ value: Int, at offset: Int) {
+            var v = UInt32(value).bigEndian
+            withUnsafeBytes(of: &v) { body.replaceSubrange(offset..<(offset + 4), with: $0) }
+        }
+        putBE32(1, at: 8)
+        putBE32(highestUsed, at: 12)
+        putBE32(indexOffset, at: 16)
+        putBE32(indexData.count, at: 20)
+        putBE32(varsOffset, at: 24)
+        putBE32(targetBOM.varsData.count, at: 28)
+        return body
     }
 
     /// Returns patched catalog, or nil when this catalog shape is unsupported.
