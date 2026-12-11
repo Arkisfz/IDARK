@@ -676,11 +676,10 @@ enum IPAEditor {
                 }
             }
             if patchedCatalog {
-                // Loose PNG declarations make IconServices use the single
-                // PNG in both modes; catalog must be the only declaration.
-                // Loose files themselves stay (overwritten below) so tools
-                // like LCSign still preview the new icon.
-                if true {
+                // Official actool shape declares IconFiles+IconName together.
+                let preserveShape = oldPrimary?["CFBundleIconFiles"] != nil
+                    && oldPrimary?["CFBundleIconName"] != nil
+                if !preserveShape {
                     var icons = oldIcons ?? [:]
                     icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
                     plist["CFBundleIcons"] = icons
@@ -1345,11 +1344,11 @@ enum AssetsCarPatcher {
             appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA", 3),
             appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA", 1)
         ]
-        // Only patch tinted when the catalog already had it; inserting a
-        // new tinted mask made LC render the whole square solid.
-        if existingAppearances.contains("ISAppearanceTintable") {
-            wanted[appearances["ISAppearanceTintable"] ?? 10] = (tinted, 2048, " 8AG", 1)
-        }
+        _ = existingAppearances; _ = tinted
+        // actool template: tinted is opaque luminance GA8, flags 3, and
+        // must exist alongside Any/Dark for appearance switching.
+        wanted[appearances["ISAppearanceTintable"] ?? 10] =
+            (ga8Luminance(fromBGRA: lightBGRA), 2048, " 8AG", 3)
 
         var replacements: [Int: Data] = [:]
         var appendedBlocks: [Data] = []
@@ -1378,6 +1377,7 @@ enum AssetsCarPatcher {
         // Some catalogs ship only an Any icon and rely on automatic dark
         // generation. Insert Dark/Tinted renditions cloned from Any.
         let darkID = appearances["UIAppearanceDark"] ?? 1
+        let tintedID = appearances["ISAppearanceTintable"] ?? 10
                 if !patchedAppearances.contains(darkID), !anyRecords.isEmpty,
            let renditionsVar = bom.vars["RENDITIONS"],
            let renditionsDesc = bom.block(renditionsVar), renditionsDesc.count >= 21,
@@ -1395,7 +1395,7 @@ enum AssetsCarPatcher {
                     return baseBlockCount + appendedBlocks.count - 1
                 }
                 var newRenditionEntries: [(value: Int, key: Int)] = []
-                for (appearanceID, spec) in [(darkID, wanted[darkID]!)] {
+                for (appearanceID, spec) in [(darkID, wanted[darkID]!), (tintedID, wanted[tintedID]!)] {
                     for any in anyRecords {
                         guard let record = makeRecord(old: any.old, raw: spec.raw,
                                                       bytesPerRow: spec.bytesPerRow,
@@ -1439,6 +1439,7 @@ enum AssetsCarPatcher {
                             replacements[headerVar] = newHeader
                         }
 patchedAppearances.insert(darkID)
+                        patchedAppearances.insert(tintedID)
 
                         // Appearance keys, sorted by name.
                         var appearanceEntries: [(name: String, value: Int, key: Int)] =
@@ -1446,7 +1447,7 @@ patchedAppearances.insert(darkID)
                                 guard let name = String(data: entry.key, encoding: .utf8) else { return nil }
                                 return (name, entry.valueBlock, entry.keyBlock)
                             }
-                        for (name, value) in [("UIAppearanceDark", darkID)]
+                        for (name, value) in [("UIAppearanceDark", darkID), ("ISAppearanceTintable", tintedID)]
                         where !appearanceEntries.contains(where: { $0.name == name }) {
                             var valueData = Data(count: 2)
                             var v = UInt16(value)
