@@ -665,29 +665,45 @@ enum IPAEditor {
                 ?? (oldPrimary?["CFBundleIconName"] as? String) ?? "AppIcon"
             var patchedCatalog = false
             if autoDark,
-               let carEntry = archive.entries.first(where: { $0.name == located.appPath + "Assets.car" }),
-               let catalog = try? archive.readSmall(carEntry, limit: 128 * 1024 * 1024),
                let lightBGRA = AssetsCarPatcher.renderedBGRA(icon, pixels: 1024, opaqueBackground: .white) {
+                // Hand-edited target catalogs are rejected by IconServices;
+                // patch pixels into an actool-generated template catalog
+                // and transplant it whole (verified on device).
                 let darkBGRA = AssetsCarPatcher.darkAdaptedBGRA(fromLightBGRA: lightBGRA, pixels: 1024)
-                if let patched = AssetsCarPatcher.patch(catalog: catalog, iconName: iconName,
+                if let patched = AssetsCarPatcher.patch(catalog: TemplateCatalog.data, iconName: "AppIcon",
                                                         light: icon, darkBGRA: darkBGRA) {
-                    replacements[carEntry.name] = patched
+                    let carName = located.appPath + "Assets.car"
+                    if archive.entries.contains(where: { $0.name == carName }) {
+                        replacements[carName] = patched
+                    } else {
+                        additions.append((carName, patched))
+                    }
                     patchedCatalog = true
                 }
             }
             if patchedCatalog {
-                // IconFiles declaration makes IconServices use the loose
-                // PNG in both modes; catalog-only declaration + complete
-                // Any/Dark/Tinted renditions is required for switching.
-                if true {
+                let preserveShape = oldPrimary?["CFBundleIconFiles"] != nil
+                    && oldPrimary?["CFBundleIconName"] != nil
+                if preserveShape {
                     var icons = oldIcons ?? [:]
-                    icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
+                    var primary = oldPrimary ?? [:]
+                    primary["CFBundleIconName"] = "AppIcon"
+                    icons["CFBundlePrimaryIcon"] = primary
                     plist["CFBundleIcons"] = icons
                     var padIcons = plist["CFBundleIcons~ipad"] as? [String: Any] ?? [:]
-                    padIcons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
+                    var padPrimary = padIcons["CFBundlePrimaryIcon"] as? [String: Any] ?? primary
+                    padPrimary["CFBundleIconName"] = "AppIcon"
+                    padIcons["CFBundlePrimaryIcon"] = padPrimary
+                    plist["CFBundleIcons~ipad"] = padIcons
+                } else {
+                    var icons = oldIcons ?? [:]
+                    icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": "AppIcon"]
+                    plist["CFBundleIcons"] = icons
+                    var padIcons = plist["CFBundleIcons~ipad"] as? [String: Any] ?? [:]
+                    padIcons["CFBundlePrimaryIcon"] = ["CFBundleIconName": "AppIcon"]
                     plist["CFBundleIcons~ipad"] = padIcons
                     plist.removeValue(forKey: "CFBundleIconFiles")
-                    plist["CFBundleIconName"] = iconName
+                    plist["CFBundleIconName"] = "AppIcon"
                 }
                 plist.removeValue(forKey: "CFBundleIconUsesAutomaticDarkModeVariant")
                 for entry in archive.entries where false {
@@ -698,7 +714,7 @@ enum IPAEditor {
                         removals.insert(entry.name)
                     }
                 }
-                warnings.append("已自动生成深色图标并写入 Assets.car，系统切换深色模式时应自动适配。")
+                warnings.append("已自动生成深色图标并写入官方模板 Assets.car；原包目录里的其他命名资源会被替换。")
             } else {
                 for (filename, pixels) in iconFiles {
                     additions.append((located.appPath + filename, try pngData(from: icon, pixels: pixels)))
