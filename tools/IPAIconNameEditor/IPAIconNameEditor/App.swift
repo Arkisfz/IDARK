@@ -605,8 +605,19 @@ enum IPAEditor {
     private static func pngDimensions(_ data: Data) -> (Int, Int)? {
         guard data.count >= 24,
               data[0] == 0x89, data[1] == 0x50, data[2] == 0x4E, data[3] == 0x47 else { return nil }
-        let width = Int(data.u32(at: 16).bigEndian)
-        let height = Int(data.u32(at: 20).bigEndian)
+        // Apple CgBI PNGs put a CgBI chunk before IHDR; scan for IHDR.
+        var ihdr: Int?
+        var offset = 8
+        while offset + 8 <= data.count {
+            let length = Int(data.u32(at: offset).bigEndian)
+            if String(data: data.subdata(in: (offset + 4)..<(offset + 8)), encoding: .ascii) == "IHDR" {
+                ihdr = offset; break
+            }
+            offset += 12 + length
+        }
+        guard let ihdr, ihdr + 16 <= data.count else { return nil }
+        let width = Int(data.u32(at: ihdr + 8).bigEndian)
+        let height = Int(data.u32(at: ihdr + 12).bigEndian)
         guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
         return (width, height)
     }
@@ -1293,10 +1304,12 @@ enum AssetsCarPatcher {
               let identifierPos = tokens.firstIndex(of: 17) else { return nil }
 
         var appearances: [String: Int] = ["UIAppearanceAny": 0, "UIAppearanceDark": 1, "ISAppearanceTintable": 10]
+        var existingAppearances = Set<String>()
         for entry in bom.treeEntries("APPEARANCEKEYS") {
             if let name = String(data: entry.key, encoding: .utf8),
                let value = bom.block(entry.valueBlock), value.count >= 2 {
                 appearances[name] = le16(value, 0)
+                existingAppearances.insert(name)
             }
         }
         var identifier: Int?
@@ -1327,14 +1340,16 @@ enum AssetsCarPatcher {
             if appearance == (appearances["UIAppearanceAny"] ?? 0),
                String(data: old.subdata(in: 24..<28), encoding: .ascii) == " 8AG" { anyIsGA8 = true }
         }
-        let ga8Only = anyIsGA8 && !hasDark
-        let wanted: [Int: (raw: Data, bytesPerRow: Int, pixelFormat: String, flags: UInt8)] = ga8Only
-            ? [appearances["UIAppearanceAny"] ?? 0: (ga8Luminance(fromBGRA: lightBGRA), 2048, " 8AG", 3)]
-            : [
-                appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA", 3),
-                appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA", 1),
-                appearances["ISAppearanceTintable"] ?? 10: (tinted, 2048, " 8AG", 1)
-            ]
+        _ = anyIsGA8; _ = hasDark
+        var wanted: [Int: (raw: Data, bytesPerRow: Int, pixelFormat: String, flags: UInt8)] = [
+            appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA", 3),
+            appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA", 1)
+        ]
+        // Only patch tinted when the catalog already had it; inserting a
+        // new tinted mask made LC render the whole square solid.
+        if existingAppearances.contains("ISAppearanceTintable") {
+            wanted[appearances["ISAppearanceTintable"] ?? 10] = (tinted, 2048, " 8AG", 1)
+        }
 
         var replacements: [Int: Data] = [:]
         var appendedBlocks: [Data] = []
@@ -1363,8 +1378,7 @@ enum AssetsCarPatcher {
         // Some catalogs ship only an Any icon and rely on automatic dark
         // generation. Insert Dark/Tinted renditions cloned from Any.
         let darkID = appearances["UIAppearanceDark"] ?? 1
-        let tintedID = appearances["ISAppearanceTintable"] ?? 10
-        if !ga8Only, !patchedAppearances.contains(darkID), !anyRecords.isEmpty,
+                if !patchedAppearances.contains(darkID), !anyRecords.isEmpty,
            let renditionsVar = bom.vars["RENDITIONS"],
            let renditionsDesc = bom.block(renditionsVar), renditionsDesc.count >= 21,
            let appearanceVar = bom.vars["APPEARANCEKEYS"],
@@ -1381,7 +1395,7 @@ enum AssetsCarPatcher {
                     return baseBlockCount + appendedBlocks.count - 1
                 }
                 var newRenditionEntries: [(value: Int, key: Int)] = []
-                for (appearanceID, spec) in [(darkID, wanted[darkID]!), (tintedID, wanted[tintedID]!)] {
+                for (appearanceID, spec) in [(darkID, wanted[darkID]!)] {
                     for any in anyRecords {
                         guard let record = makeRecord(old: any.old, raw: spec.raw,
                                                       bytesPerRow: spec.bytesPerRow,
@@ -1424,8 +1438,7 @@ enum AssetsCarPatcher {
                             withUnsafeBytes(of: &totalLE) { newHeader.replaceSubrange(16..<20, with: $0) }
                             replacements[headerVar] = newHeader
                         }
-                        patchedAppearances.insert(darkID)
-                        patchedAppearances.insert(tintedID)
+patchedAppearances.insert(darkID)
 
                         // Appearance keys, sorted by name.
                         var appearanceEntries: [(name: String, value: Int, key: Int)] =
@@ -1433,8 +1446,7 @@ enum AssetsCarPatcher {
                                 guard let name = String(data: entry.key, encoding: .utf8) else { return nil }
                                 return (name, entry.valueBlock, entry.keyBlock)
                             }
-                        for (name, value) in [("UIAppearanceDark", darkID),
-                                              ("ISAppearanceTintable", tintedID)]
+                        for (name, value) in [("UIAppearanceDark", darkID)]
                         where !appearanceEntries.contains(where: { $0.name == name }) {
                             var valueData = Data(count: 2)
                             var v = UInt16(value)
@@ -1467,7 +1479,7 @@ enum AssetsCarPatcher {
         }
         // Require at least light + dark; tinted is best-effort.
         guard patchedAppearances.contains(appearances["UIAppearanceAny"] ?? 0),
-              ga8Only || patchedAppearances.contains(appearances["UIAppearanceDark"] ?? 1) else { return nil }
+              patchedAppearances.contains(appearances["UIAppearanceDark"] ?? 1) else { return nil }
 
         // Rebuild BOM preserving block ids, vars and untouched blocks.
         var body = Data(count: 512)
