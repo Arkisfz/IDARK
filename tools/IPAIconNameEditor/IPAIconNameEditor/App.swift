@@ -665,19 +665,22 @@ enum IPAEditor {
                 }
             }
             if patchedCatalog {
-                // Loose PNG icon files take precedence in LiveContainer's
-                // IconServices path and have no dark variant, so the catalog
-                // must be the only primary icon source.
-                var icons = oldIcons ?? [:]
-                icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
-                plist["CFBundleIcons"] = icons
-                var padIcons = plist["CFBundleIcons~ipad"] as? [String: Any] ?? [:]
-                padIcons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
-                plist["CFBundleIcons~ipad"] = padIcons
-                plist.removeValue(forKey: "CFBundleIconFiles")
-                plist["CFBundleIconName"] = iconName
+                // Packages that originally declare both loose files and a
+                // catalog icon rely on that exact shape for auto-dark.
+                let preserveShape = oldPrimary?["CFBundleIconFiles"] != nil
+                    && oldPrimary?["CFBundleIconName"] != nil
+                if !preserveShape {
+                    var icons = oldIcons ?? [:]
+                    icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
+                    plist["CFBundleIcons"] = icons
+                    var padIcons = plist["CFBundleIcons~ipad"] as? [String: Any] ?? [:]
+                    padIcons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
+                    plist["CFBundleIcons~ipad"] = padIcons
+                    plist.removeValue(forKey: "CFBundleIconFiles")
+                    plist["CFBundleIconName"] = iconName
+                }
                 plist.removeValue(forKey: "CFBundleIconUsesAutomaticDarkModeVariant")
-                for entry in archive.entries {
+                for entry in archive.entries where !preserveShape {
                     guard entry.name.hasPrefix(located.appPath), !entry.isDirectory else { continue }
                     let rest = String(entry.name.dropFirst(located.appPath.count))
                     if !rest.contains("/"), rest.lowercased().hasSuffix(".png"),
@@ -705,7 +708,7 @@ enum IPAEditor {
             }
 
             // Also overwrite existing loose icon PNGs at the app root, preserving their pixel size.
-            for entry in archive.entries where !patchedCatalog {
+            for entry in archive.entries {
                 guard entry.name.hasPrefix(located.appPath), !entry.isDirectory else { continue }
                 let rest = String(entry.name.dropFirst(located.appPath.count))
                 guard !rest.contains("/"), rest.lowercased().hasSuffix(".png"),
