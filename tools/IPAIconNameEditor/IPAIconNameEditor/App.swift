@@ -1128,6 +1128,9 @@ enum AssetsCarPatcher {
                 context.setFillColor(opaqueBackground.cgColor)
                 context.fill(CGRect(origin: .zero, size: size))
             }
+            // CGContext origin is bottom-left; flip so rows are top-to-bottom.
+            context.translateBy(x: 0, y: size.height)
+            context.scaleBy(x: 1, y: -1)
             UIGraphicsPushContext(context)
             let source = image.size
             let scale = max(size.width / source.width, size.height / source.height)
