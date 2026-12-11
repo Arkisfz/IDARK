@@ -1157,7 +1157,7 @@ struct ContentView: View {
                     TextField("新的应用显示名称", text: $model.newName)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
-                    HStack {
+                    HStack(spacing: 12) {
                         if let icon = model.icon ?? model.packageIcon {
                             Image(uiImage: icon)
                                 .resizable().scaledToFill()
@@ -1169,23 +1169,53 @@ struct ContentView: View {
                                 .frame(width: 56, height: 56)
                                 .overlay(Text(model.metadata == nil ? "图标" : "无预览").font(.caption).foregroundColor(.secondary))
                         }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Button(model.icon == nil ? "从相册选择图标" : "从相册更换图标") {
-                                activeSheet = .photo
-                            }
-                            Button("从文件选择图标") {
-                                activeSheet = .iconFile
-                            }
+                        Text("选图后可双指缩放、拖动裁剪。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    HStack(spacing: 12) {
+                        Button {
+                            activeSheet = .photo
+                        } label: {
+                            Text(model.icon == nil ? "从相册选择" : "从相册更换")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.bordered)
+                        Button {
+                            activeSheet = .iconFile
+                        } label: {
+                            Text("从文件选择")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if model.originalIcon != nil || model.icon != nil {
+                        HStack(spacing: 12) {
                             if let originalIcon = model.originalIcon {
-                                Button("调整裁剪") {
+                                Button {
                                     activeSheet = .crop(CropImageItem(image: originalIcon))
+                                } label: {
+                                    Text("调整裁剪")
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.bordered)
                             }
                             if model.icon != nil {
-                                Button("还原图标", role: .destructive) { model.clearIcon() }
+                                Button(role: .destructive) {
+                                    model.clearIcon()
+                                } label: {
+                                    Text("还原图标")
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            Text("选图后可双指缩放、拖动裁剪。")
-                                .font(.footnote).foregroundColor(.secondary)
                         }
                     }
                 }
