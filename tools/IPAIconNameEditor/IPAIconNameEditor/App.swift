@@ -1183,13 +1183,21 @@ enum AssetsCarPatcher {
     }
 
     private static func ga8(fromBGRA bgra: Data) -> Data {
+        // Tinted icons are masks: background must be transparent or the
+        // whole square gets tinted solid.
         var out = Data(count: bgra.count / 2)
-        for i in 0..<(bgra.count / 4) {
+        let count = bgra.count / 4
+        let pixels = Int(sqrt(Double(count)))
+        var bg = [0.0, 0.0, 0.0]
+        for c in [0, pixels - 1, (pixels - 1) * pixels, count - 1] {
+            for ch in 0..<3 { bg[ch] += Double(bgra[c * 4 + ch]) / 4.0 }
+        }
+        for i in 0..<count {
             let b = Double(bgra[i * 4]), g = Double(bgra[i * 4 + 1]), r = Double(bgra[i * 4 + 2])
-            let a = bgra[i * 4 + 3]
-            let gray = 0.114 * b + 0.587 * g + 0.299 * r
-            out[i * 2] = UInt8(min(max(gray, 0), 255))
-            out[i * 2 + 1] = a
+            let dist = sqrt(pow(b - bg[0], 2) + pow(g - bg[1], 2) + pow(r - bg[2], 2))
+            let t = min(max((dist - 24) / 90, 0), 1)
+            out[i * 2] = 255
+            out[i * 2 + 1] = UInt8(t * Double(bgra[i * 4 + 3]))
         }
         return out
     }
