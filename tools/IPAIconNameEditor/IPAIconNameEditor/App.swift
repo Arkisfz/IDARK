@@ -676,10 +676,10 @@ enum IPAEditor {
                 }
             }
             if patchedCatalog {
-                // Official actool shape declares IconFiles+IconName together.
-                let preserveShape = oldPrimary?["CFBundleIconFiles"] != nil
-                    && oldPrimary?["CFBundleIconName"] != nil
-                if !preserveShape {
+                // IconFiles declaration makes IconServices use the loose
+                // PNG in both modes; catalog-only declaration + complete
+                // Any/Dark/Tinted renditions is required for switching.
+                if true {
                     var icons = oldIcons ?? [:]
                     icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
                     plist["CFBundleIcons"] = icons
