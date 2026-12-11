@@ -430,6 +430,7 @@ struct IPAMetadata {
     let bundleID: String
     let hasAssetsCar: Bool
     let hasAlternateIcons: Bool
+    let iconData: Data?
 }
 
 struct EditReport {
@@ -488,6 +489,44 @@ enum IPAEditor {
         return nil
     }
 
+
+    private static func originalIconData(in archive: ZipArchive, appPath: String,
+                                         plist: [String: Any]) -> Data? {
+        var bases: [String] = []
+        func addBases(from value: Any?) {
+            if let files = value as? [String] { bases.append(contentsOf: files) }
+            if let name = value as? String { bases.append(name) }
+        }
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            let icons = plist[key] as? [String: Any]
+            let primary = icons?["CFBundlePrimaryIcon"] as? [String: Any]
+            addBases(from: primary?["CFBundleIconFiles"])
+            addBases(from: primary?["CFBundleIconName"])
+        }
+        addBases(from: plist["CFBundleIconFiles"])
+        addBases(from: plist["CFBundleIconName"])
+
+        let candidates = archive.entries.filter { entry in
+            guard entry.name.hasPrefix(appPath) else { return false }
+            let filename = String(entry.name.dropFirst(appPath.count))
+            guard !filename.contains("/"), filename.lowercased().hasSuffix(".png") else { return false }
+            let lower = filename.lowercased()
+            return bases.contains { !$0.isEmpty && lower.hasPrefix($0.lowercased()) }
+                || lower.contains("appicon") || lower.contains("icon")
+        }.sorted { $0.uncompressedSize > $1.uncompressedSize }
+
+        var best: (score: CGFloat, data: Data)?
+        for entry in candidates.prefix(12) {
+            guard let data = try? archive.readSmall(entry, limit: 16 * 1024 * 1024),
+                  let image = UIImage(data: data) else { continue }
+            let score = min(image.size.width * image.scale, image.size.height * image.scale)
+            if best == nil || score > best!.score {
+                best = (score, data)
+            }
+        }
+        return best?.data
+    }
+
     static func inspect(url: URL) throws -> IPAMetadata {
         let archive = try ZipArchive(url: url)
         let located = try locateApp(in: archive)
@@ -507,7 +546,8 @@ enum IPAEditor {
             displayName: name,
             bundleID: located.plist["CFBundleIdentifier"] as? String ?? "未知 Bundle ID",
             hasAssetsCar: archive.entries.contains { $0.name == located.appPath + "Assets.car" },
-            hasAlternateIcons: icons?["CFBundleAlternateIcons"] != nil)
+            hasAlternateIcons: icons?["CFBundleAlternateIcons"] != nil,
+            iconData: originalIconData(in: archive, appPath: located.appPath, plist: located.plist))
     }
 
     private static func modifiedStrings(_ data: Data, newName: String) throws -> Data? {
@@ -952,6 +992,7 @@ final class EditorViewModel: ObservableObject {
     @Published var newName = ""
     @Published var icon: UIImage?
     @Published var originalIcon: UIImage?
+    @Published var packageIcon: UIImage?
     @Published var exportedURL: URL?
     @Published var warnings: [String] = []
     @Published var status = "先导入一个 IPA。"
@@ -964,7 +1005,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func importIPA(_ source: URL) {
-        isWorking = true; errorMessage = nil; exportedURL = nil; warnings = []
+        isWorking = true; errorMessage = nil; exportedURL = nil; warnings = []; packageIcon = nil
         status = "正在导入并读取 IPA…"
         Task {
             do {
@@ -985,6 +1026,7 @@ final class EditorViewModel: ObservableObject {
                 importedURL = result.0
                 importedName = source.lastPathComponent
                 metadata = result.1
+                packageIcon = result.1.iconData.flatMap { UIImage(data: $0) }
                 newName = result.1.displayName
                 status = "已读取：\(result.1.displayName)"
             } catch {
@@ -1061,14 +1103,29 @@ final class EditorViewModel: ObservableObject {
     }
 }
 
+
+enum ActiveSheet: Identifiable {
+    case photo
+    case iconFile
+    case crop(CropImageItem)
+    case export(ShareItem)
+    case share(ShareItem)
+
+    var id: String {
+        switch self {
+        case .photo: return "photo"
+        case .iconFile: return "iconFile"
+        case .crop(let item): return "crop-\(item.id.uuidString)"
+        case .export(let item): return "export-\(item.id.uuidString)"
+        case .share(let item): return "share-\(item.id.uuidString)"
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var model = EditorViewModel()
     @State private var showingIPAImporter = false
-    @State private var showingIconImporter = false
-    @State private var showingPhotoPicker = false
-    @State private var cropItem: CropImageItem?
-    @State private var shareItem: ShareItem?
-    @State private var exportItem: ShareItem?
+    @State private var activeSheet: ActiveSheet?
 
     private var ipaTypes: [UTType] {
         var types: [UTType] = [.zip, .data]
@@ -1101,7 +1158,7 @@ struct ContentView: View {
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
                     HStack {
-                        if let icon = model.icon {
+                        if let icon = model.icon ?? model.packageIcon {
                             Image(uiImage: icon)
                                 .resizable().scaledToFill()
                                 .frame(width: 56, height: 56)
@@ -1110,18 +1167,18 @@ struct ContentView: View {
                             RoundedRectangle(cornerRadius: 12)
                                 .fill(Color.secondary.opacity(0.15))
                                 .frame(width: 56, height: 56)
-                                .overlay(Text("图标").font(.caption).foregroundColor(.secondary))
+                                .overlay(Text(model.metadata == nil ? "图标" : "无预览").font(.caption).foregroundColor(.secondary))
                         }
                         VStack(alignment: .leading, spacing: 6) {
                             Button(model.icon == nil ? "从相册选择图标" : "从相册更换图标") {
-                                showingPhotoPicker = true
+                                activeSheet = .photo
                             }
                             Button("从文件选择图标") {
-                                showingIconImporter = true
+                                activeSheet = .iconFile
                             }
                             if let originalIcon = model.originalIcon {
                                 Button("调整裁剪") {
-                                    cropItem = CropImageItem(image: originalIcon)
+                                    activeSheet = .crop(CropImageItem(image: originalIcon))
                                 }
                             }
                             if model.icon != nil {
@@ -1135,7 +1192,7 @@ struct ContentView: View {
 
                 Section(header: Text("3. 导出")) {
                     Button("导出并选择保存位置") {
-                        model.exportIPA { url in exportItem = ShareItem(url: url) }
+                        model.exportIPA { url in activeSheet = .export(ShareItem(url: url)) }
                     }
                         .disabled(model.importedURL == nil || model.isWorking ||
                                   model.newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1143,8 +1200,8 @@ struct ContentView: View {
                     Text(model.status).font(.footnote).foregroundColor(.secondary)
                     if let exported = model.exportedURL {
                         Text(exported.lastPathComponent).font(.footnote)
-                        Button("重新选择保存位置") { exportItem = ShareItem(url: exported) }
-                        Button("分享导出文件") { shareItem = ShareItem(url: exported) }
+                        Button("重新选择保存位置") { activeSheet = .export(ShareItem(url: exported)) }
+                        Button("分享导出文件") { activeSheet = .share(ShareItem(url: exported)) }
                     }
                     ForEach(model.warnings, id: \.self) { warning in
                         Text(warning).font(.footnote).foregroundColor(.orange)
@@ -1163,41 +1220,42 @@ struct ContentView: View {
                     model.errorMessage = error.localizedDescription
                 }
             }
-            .sheet(isPresented: $showingIconImporter) {
-                IconDocumentPicker { url in
-                    showingIconImporter = false
-                    if let url, let image = model.loadIcon(url) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            cropItem = CropImageItem(image: image)
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .photo:
+                    PhotoPicker { image in
+                        activeSheet = nil
+                        if let image {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                activeSheet = .crop(CropImageItem(image: image))
+                            }
                         }
                     }
-                }
-            }
-            .sheet(isPresented: $showingPhotoPicker) {
-                PhotoPicker { image in
-                    showingPhotoPicker = false
-                    if let image {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            cropItem = CropImageItem(image: image)
+                case .iconFile:
+                    IconDocumentPicker { url in
+                        activeSheet = nil
+                        if let url, let image = model.loadIcon(url) {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                activeSheet = .crop(CropImageItem(image: image))
+                            }
                         }
                     }
+                case .crop(let item):
+                    IconCropView(image: item.image, onCancel: {
+                        activeSheet = nil
+                    }, onConfirm: { cropped in
+                        model.setIcon(cropped, original: item.image)
+                        activeSheet = nil
+                    })
+                case .export(let item):
+                    ExportDocumentPicker(url: item.url) { saved in
+                        activeSheet = nil
+                        model.finishExport(saved: saved)
+                    }
+                case .share(let item):
+                    ShareSheet(url: item.url)
                 }
             }
-            .fullScreenCover(item: $cropItem) { item in
-                IconCropView(image: item.image, onCancel: {
-                    cropItem = nil
-                }, onConfirm: { cropped in
-                    model.setIcon(cropped, original: item.image)
-                    cropItem = nil
-                })
-            }
-            .sheet(item: $exportItem) { item in
-                ExportDocumentPicker(url: item.url) { saved in
-                    exportItem = nil
-                    model.finishExport(saved: saved)
-                }
-            }
-            .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
             .alert("出错了", isPresented: Binding(
                 get: { model.errorMessage != nil },
                 set: { if !$0 { model.errorMessage = nil } })) {
