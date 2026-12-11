@@ -611,7 +611,7 @@ enum IPAEditor {
         return (width, height)
     }
 
-    static func modify(input: URL, output: URL, newName: String, icon: UIImage?) throws -> EditReport {
+    static func modify(input: URL, output: URL, newName: String, icon: UIImage?, autoDark: Bool) throws -> EditReport {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw EditorError.message("应用名称不能为空。") }
         guard trimmed.count <= 100 else { throw EditorError.message("应用名称太长。") }
@@ -652,16 +652,46 @@ enum IPAEditor {
             let phoneBases = ["ZoeCustomIcon20x20", "ZoeCustomIcon29x29", "ZoeCustomIcon40x40", "ZoeCustomIcon60x60"]
             let padBases = ["ZoeCustomIcon76x76", "ZoeCustomIcon83.5x83.5"]
             let oldIcons = plist["CFBundleIcons"] as? [String: Any]
-            if oldIcons?["CFBundleAlternateIcons"] != nil {
-                warnings.append("原包带备用图标定义，已移除备用图标定义以便新图标生效；应用内切换图标功能可能受影响。")
+            let oldPrimary = oldIcons?["CFBundlePrimaryIcon"] as? [String: Any]
+            let iconName = (plist["CFBundleIconName"] as? String)
+                ?? (oldPrimary?["CFBundleIconName"] as? String) ?? "AppIcon"
+            var patchedCatalog = false
+            if autoDark,
+               let carEntry = archive.entries.first(where: { $0.name == located.appPath + "Assets.car" }),
+               let catalog = try? archive.readSmall(carEntry, limit: 128 * 1024 * 1024),
+               let lightBGRA = AssetsCarPatcher.renderedBGRA(icon, pixels: 1024, opaqueBackground: .white) {
+                let darkBGRA = AssetsCarPatcher.darkAdaptedBGRA(fromLightBGRA: lightBGRA, pixels: 1024)
+                if let patched = AssetsCarPatcher.patch(catalog: catalog, iconName: iconName,
+                                                        light: icon, darkBGRA: darkBGRA) {
+                    replacements[carEntry.name] = patched
+                    patchedCatalog = true
+                }
             }
-            plist["CFBundleIcons"] = ["CFBundlePrimaryIcon": ["CFBundleIconFiles": phoneBases]]
-            plist["CFBundleIcons~ipad"] = ["CFBundlePrimaryIcon": ["CFBundleIconFiles": padBases]]
-            plist["CFBundleIconFiles"] = phoneBases
-            plist.removeValue(forKey: "CFBundleIconName")
-
-            if archive.entries.contains(where: { $0.name == located.appPath + "Assets.car" }) {
-                warnings.append("原图标在 Assets.car 中；已取消 CFBundleIconName 并改用独立 PNG 覆盖。若应用运行时主动切换备用图标，仍可能恢复旧图标。")
+            if patchedCatalog {
+                var icons = oldIcons ?? [:]
+                icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName,
+                                                "CFBundleIconFiles": phoneBases]
+                plist["CFBundleIcons"] = icons
+                var padIcons = plist["CFBundleIcons~ipad"] as? [String: Any] ?? [:]
+                padIcons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName,
+                                                   "CFBundleIconFiles": padBases]
+                plist["CFBundleIcons~ipad"] = padIcons
+                plist["CFBundleIconFiles"] = phoneBases
+                plist["CFBundleIconName"] = iconName
+                warnings.append("已自动生成深色图标并写入 Assets.car，系统切换深色模式时应自动适配。")
+            } else {
+                if oldIcons?["CFBundleAlternateIcons"] != nil {
+                    warnings.append("原包带备用图标定义，已移除备用图标定义以便新图标生效；应用内切换图标功能可能受影响。")
+                }
+                plist["CFBundleIcons"] = ["CFBundlePrimaryIcon": ["CFBundleIconFiles": phoneBases]]
+                plist["CFBundleIcons~ipad"] = ["CFBundlePrimaryIcon": ["CFBundleIconFiles": padBases]]
+                plist["CFBundleIconFiles"] = phoneBases
+                plist.removeValue(forKey: "CFBundleIconName")
+                if autoDark {
+                    warnings.append("这个包没有可改写的浅色/深色图标资源，已只导出普通图标，不会自动切换深色。")
+                } else if archive.entries.contains(where: { $0.name == located.appPath + "Assets.car" }) {
+                    warnings.append("原图标在 Assets.car 中；已取消 CFBundleIconName 并改用独立 PNG 覆盖。若应用运行时主动切换备用图标，仍可能恢复旧图标。")
+                }
             }
 
             // Also overwrite existing loose icon PNGs at the app root, preserving their pixel size.
@@ -984,6 +1014,317 @@ struct IconCropView: View {
     }
 }
 
+
+// MARK: - Assets.car light/dark icon patching
+
+enum AssetsCarPatcher {
+    private static func be32(_ data: Data, _ offset: Int) -> Int {
+        Int(data.u32(at: offset).bigEndian)
+    }
+    private static func le32(_ data: Data, _ offset: Int) -> Int {
+        Int(data.u32(at: offset))
+    }
+    private static func le16(_ data: Data, _ offset: Int) -> Int {
+        Int(data.u16(at: offset))
+    }
+    private static func appendBE32(_ value: Int, to data: inout Data) {
+        var v = UInt32(value).bigEndian
+        withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+    }
+    private static func appendLE32(_ value: Int, to data: inout Data) {
+        var v = UInt32(value)
+        withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+    }
+
+    private struct BOM {
+        let data: Data
+        let blocks: [(offset: Int, length: Int)]
+        let vars: [String: Int]
+        let varsData: Data
+        func block(_ index: Int) -> Data? {
+            guard blocks.indices.contains(index) else { return nil }
+            let b = blocks[index]
+            guard b.offset != 0xFFFF_FFFF, b.length != 0xFFFF_FFFF,
+                  b.offset + b.length <= data.count else { return nil }
+            return data.subdata(in: b.offset..<(b.offset + b.length))
+        }
+        func treeEntries(_ name: String) -> [(key: Data, valueBlock: Int)] {
+            guard let varIndex = vars[name], let desc = block(varIndex), desc.count >= 21 else { return [] }
+            let root = be32(desc, 8)
+            let inline = desc[20] != 0
+            var node = root
+            var guardCount = 0
+            while guardCount < 10000 {
+                guardCount += 1
+                guard let b = block(node), b.count >= 12 else { return [] }
+                let isLeaf = Int(b.u16(at: 0).bigEndian)
+                if isLeaf != 0 { break }
+                guard b.count >= 20 else { return [] }
+                node = be32(b, 12)
+            }
+            var entries: [(Data, Int)] = []
+            var seen = Set<Int>()
+            while node != 0, !seen.contains(node), guardCount < 20000 {
+                seen.insert(node); guardCount += 1
+                guard let b = block(node), b.count >= 12 else { break }
+                let count = Int(b.u16(at: 2).bigEndian)
+                let forward = be32(b, 4)
+                for i in 0..<count {
+                    let p = 12 + i * 8
+                    guard p + 8 <= b.count else { break }
+                    let valueBlock = be32(b, p)
+                    let keyBlock = be32(b, p + 4)
+                    let key: Data
+                    if inline {
+                        var v = UInt32(keyBlock).bigEndian
+                        key = withUnsafeBytes(of: &v) { Data($0) }
+                    } else {
+                        key = block(keyBlock) ?? Data()
+                    }
+                    entries.append((key, valueBlock))
+                }
+                node = forward
+            }
+            return entries
+        }
+    }
+
+    private static func parseBOM(_ data: Data) -> BOM? {
+        guard data.count >= 512, String(data: data.prefix(8), encoding: .ascii) == "BOMStore" else { return nil }
+        let indexOff = be32(data, 16), indexLen = be32(data, 20)
+        let varsOff = be32(data, 24), varsLen = be32(data, 28)
+        guard indexOff + indexLen <= data.count, varsOff + varsLen <= data.count, indexLen >= 4 else { return nil }
+        let count = be32(data, indexOff)
+        guard count < 100000, indexOff + 4 + count * 8 <= data.count else { return nil }
+        var blocks: [(Int, Int)] = []
+        for i in 0..<count {
+            blocks.append((be32(data, indexOff + 4 + i * 8), be32(data, indexOff + 8 + i * 8)))
+        }
+        var vars: [String: Int] = [:]
+        var p = varsOff
+        guard p + 4 <= varsOff + varsLen else { return nil }
+        let varCount = be32(data, p); p += 4
+        for _ in 0..<varCount {
+            guard p + 5 <= varsOff + varsLen else { return nil }
+            let idx = be32(data, p); let len = Int(data[p + 4]); p += 5
+            guard p + len <= varsOff + varsLen,
+                  let name = String(data: data.subdata(in: p..<(p + len)), encoding: .utf8) else { return nil }
+            vars[name] = idx; p += len
+        }
+        return BOM(data: data, blocks: blocks, vars: vars,
+                   varsData: data.subdata(in: varsOff..<(varsOff + varsLen)))
+    }
+
+    static func renderedBGRA(_ image: UIImage, pixels: Int, opaqueBackground: UIColor?) -> Data? {
+        let size = CGSize(width: pixels, height: pixels)
+        var raw = Data(count: pixels * pixels * 4)
+        let ok: Bool = raw.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(data: buffer.baseAddress, width: pixels, height: pixels,
+                                          bitsPerComponent: 8, bytesPerRow: pixels * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue |
+                                                      CGBitmapInfo.byteOrder32Little.rawValue) else { return false }
+            if let opaqueBackground {
+                context.setFillColor(opaqueBackground.cgColor)
+                context.fill(CGRect(origin: .zero, size: size))
+            }
+            UIGraphicsPushContext(context)
+            let source = image.size
+            let scale = max(size.width / source.width, size.height / source.height)
+            let drawn = CGSize(width: source.width * scale, height: source.height * scale)
+            image.draw(in: CGRect(x: (size.width - drawn.width) / 2,
+                                  y: (size.height - drawn.height) / 2,
+                                  width: drawn.width, height: drawn.height))
+            UIGraphicsPopContext()
+            return true
+        }
+        return ok ? raw : nil
+    }
+
+    static func darkAdaptedBGRA(fromLightBGRA light: Data, pixels: Int) -> Data {
+        var out = light
+        let count = pixels * pixels
+        guard light.count >= count * 4 else { return out }
+        // Average the four corners as the presumed background colour.
+        var bg = [0.0, 0.0, 0.0]
+        let corners = [0, pixels - 1, (pixels - 1) * pixels, count - 1]
+        for c in corners {
+            for ch in 0..<3 { bg[ch] += Double(light[c * 4 + ch]) / 4.0 }
+        }
+        for i in 0..<count {
+            let p = i * 4
+            let b = Double(light[p]), g = Double(light[p + 1]), r = Double(light[p + 2])
+            let a = Double(light[p + 3])
+            let dist = sqrt(pow(b - bg[0], 2) + pow(g - bg[1], 2) + pow(r - bg[2], 2))
+            // Near-background pixels become a dark version of the background;
+            // foreground pixels are kept, slightly brightened.
+            let t = min(max((dist - 24) / 90, 0), 1)
+            let darkBg = [bg[0] * 0.16 + 8, bg[1] * 0.16 + 8, bg[2] * 0.16 + 10]
+            let fg = [min(b * 1.06 + 4, 255), min(g * 1.06 + 4, 255), min(r * 1.06 + 4, 255)]
+            for ch in 0..<3 {
+                let value = darkBg[ch] * (1 - t) + fg[ch] * t
+                out[p + ch] = UInt8(min(max(value * a / 255.0, 0), 255))
+            }
+        }
+        return out
+    }
+
+    private static func ga8(fromBGRA bgra: Data) -> Data {
+        var out = Data(count: bgra.count / 2)
+        for i in 0..<(bgra.count / 4) {
+            let b = Double(bgra[i * 4]), g = Double(bgra[i * 4 + 1]), r = Double(bgra[i * 4 + 2])
+            let a = bgra[i * 4 + 3]
+            let gray = 0.114 * b + 0.587 * g + 0.299 * r
+            out[i * 2] = UInt8(min(max(gray, 0), 255))
+            out[i * 2 + 1] = a
+        }
+        return out
+    }
+
+    private static func lzfseEncode(_ raw: Data) -> Data? {
+        let capacity = raw.count + 4096
+        var out = Data(count: capacity)
+        let written: Int = out.withUnsafeMutableBytes { dst in
+            raw.withUnsafeBytes { src in
+                compression_encode_buffer(dst.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity,
+                                          src.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count,
+                                          nil, COMPRESSION_LZFSE)
+            }
+        }
+        guard written > 0 else { return nil }
+        out.count = written
+        return out
+    }
+
+    private static func mlecPayload(raw: Data, pixels: Int, bytesPerRow: Int, originalHeader: Data) -> Data? {
+        var payload = Data()
+        payload.append(originalHeader.prefix(16))
+        let rowsPerChunk = (pixels + 2) / 3
+        var row = 0
+        while row < pixels {
+            let rows = min(rowsPerChunk, pixels - row)
+            let chunkRaw = raw.subdata(in: (row * bytesPerRow)..<((row + rows) * bytesPerRow))
+            guard let compressed = lzfseEncode(chunkRaw) else { return nil }
+            payload.append(Data("KCBC".utf8))
+            appendLE32(0, to: &payload); appendLE32(0, to: &payload)
+            appendLE32(rows, to: &payload); appendLE32(compressed.count, to: &payload)
+            payload.append(compressed)
+            row += rows
+        }
+        return payload
+    }
+
+    /// Returns patched catalog, or nil when this catalog shape is unsupported.
+    static func patch(catalog: Data, iconName: String, light: UIImage, darkBGRA: Data) -> Data? {
+        guard let bom = parseBOM(catalog),
+              let keyFormatIndex = bom.vars["KEYFORMAT"],
+              let keyFormat = bom.block(keyFormatIndex), keyFormat.count >= 12 else { return nil }
+        let tokenCount = le32(keyFormat, 8)
+        guard tokenCount > 0, tokenCount < 64, keyFormat.count >= 12 + tokenCount * 4 else { return nil }
+        let tokens = (0..<tokenCount).map { le32(keyFormat, 12 + $0 * 4) }
+        // Attribute ids: appearance 7, idiom 15, identifier 17.
+        guard let appearancePos = tokens.firstIndex(of: 7),
+              let identifierPos = tokens.firstIndex(of: 17) else { return nil }
+
+        var appearances: [String: Int] = ["UIAppearanceAny": 0, "UIAppearanceDark": 1, "ISAppearanceTintable": 10]
+        for entry in bom.treeEntries("APPEARANCEKEYS") {
+            if let name = String(data: entry.key, encoding: .utf8),
+               let value = bom.block(entry.valueBlock), value.count >= 2 {
+                appearances[name] = le16(value, 0)
+            }
+        }
+        var identifier: Int?
+        for entry in bom.treeEntries("FACETKEYS") {
+            guard String(data: entry.key, encoding: .utf8) == iconName,
+                  let value = bom.block(entry.valueBlock), value.count >= 6 else { continue }
+            let pairs = le16(value, 4)
+            for i in 0..<pairs {
+                let p = 6 + i * 4
+                guard p + 4 <= value.count else { break }
+                if le16(value, p) == 17 { identifier = le16(value, p + 2) }
+            }
+        }
+        guard let iconIdentifier = identifier else { return nil }
+
+        guard let lightBGRA = renderedBGRA(light, pixels: 1024, opaqueBackground: .white) else { return nil }
+        let tinted = ga8(fromBGRA: darkBGRA)
+        let wanted: [Int: (raw: Data, bytesPerRow: Int, pixelFormat: String)] = [
+            appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA"),
+            appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA"),
+            appearances["ISAppearanceTintable"] ?? 10: (tinted, 2048, " 8AG")
+        ]
+
+        var replacements: [Int: Data] = [:]
+        var patchedAppearances = Set<Int>()
+        for entry in bom.treeEntries("RENDITIONS") {
+            let key = entry.key
+            guard key.count >= tokenCount * 2 else { continue }
+            let appearance = le16(key, appearancePos * 2)
+            let ident = le16(key, identifierPos * 2)
+            guard ident == iconIdentifier, let spec = wanted[appearance],
+                  let old = bom.block(entry.valueBlock), old.count >= 184,
+                  String(data: old.prefix(4), encoding: .ascii) == "ISTC" else { continue }
+            let width = le32(old, 12), height = le32(old, 16)
+            let layout = le16(old, 36)
+            let pixelFormat = String(data: old.subdata(in: 24..<28), encoding: .ascii) ?? ""
+            guard width == 1024, height == 1024, layout == 12, pixelFormat == spec.pixelFormat else { continue }
+            let tlvLength = le32(old, 168)
+            guard 184 + tlvLength <= old.count else { continue }
+            let oldPayload = old.subdata(in: (184 + tlvLength)..<old.count)
+            guard oldPayload.count >= 16,
+                  String(data: oldPayload.prefix(4), encoding: .ascii) == "MLEC",
+                  let payload = mlecPayload(raw: spec.raw, pixels: 1024,
+                                            bytesPerRow: spec.bytesPerRow,
+                                            originalHeader: oldPayload) else { continue }
+            var record = old.subdata(in: 0..<(184 + tlvLength))
+            var length = UInt32(payload.count)
+            withUnsafeBytes(of: &length) { record.replaceSubrange(180..<184, with: $0) }
+            record.append(payload)
+            replacements[entry.valueBlock] = record
+            patchedAppearances.insert(appearance)
+        }
+        // Require at least light + dark; tinted is best-effort.
+        guard patchedAppearances.contains(appearances["UIAppearanceAny"] ?? 0),
+              patchedAppearances.contains(appearances["UIAppearanceDark"] ?? 1) else { return nil }
+
+        // Rebuild BOM preserving block ids, vars and untouched blocks.
+        var body = Data(count: 512)
+        var index: [(Int, Int)] = []
+        for (i, blockInfo) in bom.blocks.enumerated() {
+            if blockInfo.offset == 0xFFFF_FFFF {
+                index.append((0xFFFF_FFFF, 0xFFFF_FFFF)); continue
+            }
+            if blockInfo.length == 0 {
+                index.append((0, 0)); continue
+            }
+            guard let original = bom.block(i) else { return nil }
+            let content = replacements[i] ?? original
+            index.append((body.count, content.count))
+            body.append(content)
+        }
+        let indexOffset = body.count
+        var indexData = Data()
+        appendBE32(index.count, to: &indexData)
+        for item in index { appendBE32(item.0, to: &indexData); appendBE32(item.1, to: &indexData) }
+        indexData.append(Data(count: 20))
+        body.append(indexData)
+        let varsOffset = body.count
+        body.append(bom.varsData)
+        body.replaceSubrange(0..<8, with: Data("BOMStore".utf8))
+        func putBE32(_ value: Int, at offset: Int) {
+            var v = UInt32(value).bigEndian
+            withUnsafeBytes(of: &v) { body.replaceSubrange(offset..<(offset + 4), with: $0) }
+        }
+        putBE32(1, at: 8)
+        putBE32(bom.blocks.count, at: 12)
+        putBE32(indexOffset, at: 16)
+        putBE32(indexData.count, at: 20)
+        putBE32(varsOffset, at: 24)
+        putBE32(bom.varsData.count, at: 28)
+        return body
+    }
+}
+
 @MainActor
 final class EditorViewModel: ObservableObject {
     @Published var importedURL: URL?
@@ -993,6 +1334,8 @@ final class EditorViewModel: ObservableObject {
     @Published var icon: UIImage?
     @Published var originalIcon: UIImage?
     @Published var packageIcon: UIImage?
+    @Published var autoDark = true
+    @Published var darkIcon: UIImage?
     @Published var exportedURL: URL?
     @Published var warnings: [String] = []
     @Published var status = "先导入一个 IPA。"
@@ -1056,6 +1399,7 @@ final class EditorViewModel: ObservableObject {
     func setIcon(_ image: UIImage, original: UIImage) {
         icon = image
         originalIcon = original
+        refreshDarkPreview()
         exportedURL = nil
         errorMessage = nil
         status = "已选择新图标。"
@@ -1064,14 +1408,36 @@ final class EditorViewModel: ObservableObject {
     func clearIcon() {
         icon = nil
         originalIcon = nil
+        darkIcon = nil
         exportedURL = nil
         status = "已还原原图标。"
+    }
+
+    func refreshDarkPreview() {
+        guard autoDark, let icon,
+              let light = AssetsCarPatcher.renderedBGRA(icon, pixels: 256, opaqueBackground: .white) else {
+            darkIcon = nil
+            return
+        }
+        let dark = AssetsCarPatcher.darkAdaptedBGRA(fromLightBGRA: light, pixels: 256)
+        guard let provider = CGDataProvider(data: dark as CFData),
+              let cgImage = CGImage(width: 256, height: 256, bitsPerComponent: 8, bitsPerPixel: 32,
+                                    bytesPerRow: 256 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue |
+                                                             CGBitmapInfo.byteOrder32Little.rawValue),
+                                    provider: provider, decode: nil, shouldInterpolate: true,
+                                    intent: .defaultIntent) else {
+            darkIcon = nil
+            return
+        }
+        darkIcon = UIImage(cgImage: cgImage)
     }
 
     func exportIPA(completion: @escaping (URL) -> Void) {
         guard let input = importedURL else { return }
         let name = newName
         let selectedIcon = icon
+        let selectedAutoDark = autoDark
         isWorking = true; errorMessage = nil; warnings = []
         status = "正在生成修改后的 IPA…"
         Task {
@@ -1084,7 +1450,7 @@ final class EditorViewModel: ObservableObject {
                     .joined(separator: "-")
                 let output = folder.appendingPathComponent("\(safeName.isEmpty ? "Modified" : safeName)-modified.ipa")
                 let report = try await Task.detached(priority: .userInitiated) {
-                    try IPAEditor.modify(input: input, output: output, newName: name, icon: selectedIcon)
+                    try IPAEditor.modify(input: input, output: output, newName: name, icon: selectedIcon, autoDark: selectedAutoDark)
                 }.value
                 exportedURL = output
                 warnings = report.warnings
@@ -1216,6 +1582,18 @@ struct ContentView: View {
                                 }
                                 .buttonStyle(.bordered)
                             }
+                        }
+                    }
+                    Toggle("自动适配深色图标", isOn: $model.autoDark)
+                        .onChange(of: model.autoDark) { _ in model.refreshDarkPreview() }
+                    if model.autoDark, let darkIcon = model.darkIcon {
+                        HStack(spacing: 12) {
+                            Image(uiImage: darkIcon)
+                                .resizable().scaledToFill()
+                                .frame(width: 56, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Text("深色模式预览（自动生成）")
+                                .font(.footnote).foregroundColor(.secondary)
                         }
                     }
                 }
