@@ -676,11 +676,11 @@ enum IPAEditor {
                 }
             }
             if patchedCatalog {
-                // Packages that originally declare both loose files and a
-                // catalog icon rely on that exact shape for auto-dark.
-                let preserveShape = oldPrimary?["CFBundleIconFiles"] != nil
-                    && oldPrimary?["CFBundleIconName"] != nil
-                if !preserveShape {
+                // Loose PNG declarations make IconServices use the single
+                // PNG in both modes; catalog must be the only declaration.
+                // Loose files themselves stay (overwritten below) so tools
+                // like LCSign still preview the new icon.
+                if true {
                     var icons = oldIcons ?? [:]
                     icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
                     plist["CFBundleIcons"] = icons
@@ -691,7 +691,7 @@ enum IPAEditor {
                     plist["CFBundleIconName"] = iconName
                 }
                 plist.removeValue(forKey: "CFBundleIconUsesAutomaticDarkModeVariant")
-                for entry in archive.entries where !preserveShape {
+                for entry in archive.entries where false {
                     guard entry.name.hasPrefix(located.appPath), !entry.isDirectory else { continue }
                     let rest = String(entry.name.dropFirst(located.appPath.count))
                     if !rest.contains("/"), rest.lowercased().hasSuffix(".png"),
