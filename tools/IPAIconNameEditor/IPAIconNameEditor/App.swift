@@ -622,6 +622,7 @@ enum IPAEditor {
         var warnings: [String] = []
         var replacements: [String: Data] = [:]
         var additions: [(String, Data)] = []
+        var removals = Set<String>()
 
         plist["CFBundleDisplayName"] = trimmed
         // CFBundleName is an internal short name; only mirror it when it was absent,
@@ -645,10 +646,6 @@ enum IPAEditor {
                 ("ZoeCustomIcon83.5x83.5@2x~ipad.png", 167),
                 ("ZoeCustomIcon1024x1024@1x.png", 1024)
             ]
-            for (filename, pixels) in iconFiles {
-                additions.append((located.appPath + filename, try pngData(from: icon, pixels: pixels)))
-            }
-
             let phoneBases = ["ZoeCustomIcon20x20", "ZoeCustomIcon29x29", "ZoeCustomIcon40x40", "ZoeCustomIcon60x60"]
             let padBases = ["ZoeCustomIcon76x76", "ZoeCustomIcon83.5x83.5"]
             let oldIcons = plist["CFBundleIcons"] as? [String: Any]
@@ -668,18 +665,31 @@ enum IPAEditor {
                 }
             }
             if patchedCatalog {
+                // Loose PNG icon files take precedence in LiveContainer's
+                // IconServices path and have no dark variant, so the catalog
+                // must be the only primary icon source.
                 var icons = oldIcons ?? [:]
-                icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName,
-                                                "CFBundleIconFiles": phoneBases]
+                icons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
                 plist["CFBundleIcons"] = icons
                 var padIcons = plist["CFBundleIcons~ipad"] as? [String: Any] ?? [:]
-                padIcons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName,
-                                                   "CFBundleIconFiles": padBases]
+                padIcons["CFBundlePrimaryIcon"] = ["CFBundleIconName": iconName]
                 plist["CFBundleIcons~ipad"] = padIcons
-                plist["CFBundleIconFiles"] = phoneBases
+                plist.removeValue(forKey: "CFBundleIconFiles")
                 plist["CFBundleIconName"] = iconName
+                plist["CFBundleIconUsesAutomaticDarkModeVariant"] = true
+                for entry in archive.entries {
+                    guard entry.name.hasPrefix(located.appPath), !entry.isDirectory else { continue }
+                    let rest = String(entry.name.dropFirst(located.appPath.count))
+                    if !rest.contains("/"), rest.lowercased().hasSuffix(".png"),
+                       rest.lowercased().contains("icon") {
+                        removals.insert(entry.name)
+                    }
+                }
                 warnings.append("已自动生成深色图标并写入 Assets.car，系统切换深色模式时应自动适配。")
             } else {
+                for (filename, pixels) in iconFiles {
+                    additions.append((located.appPath + filename, try pngData(from: icon, pixels: pixels)))
+                }
                 if oldIcons?["CFBundleAlternateIcons"] != nil {
                     warnings.append("原包带备用图标定义，已移除备用图标定义以便新图标生效；应用内切换图标功能可能受影响。")
                 }
@@ -695,7 +705,7 @@ enum IPAEditor {
             }
 
             // Also overwrite existing loose icon PNGs at the app root, preserving their pixel size.
-            for entry in archive.entries {
+            for entry in archive.entries where !patchedCatalog {
                 guard entry.name.hasPrefix(located.appPath), !entry.isDirectory else { continue }
                 let rest = String(entry.name.dropFirst(located.appPath.count))
                 guard !rest.contains("/"), rest.lowercased().hasSuffix(".png"),
@@ -715,7 +725,7 @@ enum IPAEditor {
         let writer = try ZipWriter(url: output)
         var removedSignature = false
         for entry in archive.entries {
-            if additionNames.contains(entry.name) { continue }
+            if additionNames.contains(entry.name) || removals.contains(entry.name) { continue }
             // The old signature/provisioning profile no longer matches the modified bundle.
             if entry.name.hasPrefix(located.appPath + "_CodeSignature/") ||
                entry.name == located.appPath + "embedded.mobileprovision" {
