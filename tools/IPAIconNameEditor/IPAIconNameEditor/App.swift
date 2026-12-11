@@ -1212,7 +1212,7 @@ enum AssetsCarPatcher {
     private static func mlecPayload(raw: Data, pixels: Int, bytesPerRow: Int, originalHeader: Data) -> Data? {
         var payload = Data()
         payload.append(originalHeader.prefix(16))
-        let rowsPerChunk = (pixels + 2) / 3
+        let rowsPerChunk = pixels == 1024 ? 341 : (pixels + 2) / 3
         var row = 0
         while row < pixels {
             let rows = min(rowsPerChunk, pixels - row)
