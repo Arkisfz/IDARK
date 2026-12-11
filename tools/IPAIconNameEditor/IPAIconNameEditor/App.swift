@@ -1241,6 +1241,8 @@ enum AssetsCarPatcher {
                                         originalHeader: header) else { return nil }
         var record = old.subdata(in: 0..<(184 + tlvLength))
         record.replaceSubrange(24..<28, with: Data(pixelFormat.utf8))
+        var formatKind = UInt32(pixelFormat == "BGRA" ? 1 : 2)
+        withUnsafeBytes(of: &formatKind) { record.replaceSubrange(28..<32, with: $0) }
         // Update bytesPerRow TLV (0x3ef) when present.
         var p = 184
         while p + 8 <= 184 + tlvLength {
