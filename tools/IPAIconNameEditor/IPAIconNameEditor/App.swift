@@ -1202,6 +1202,16 @@ enum AssetsCarPatcher {
         return out
     }
 
+    private static func ga8Luminance(fromBGRA bgra: Data) -> Data {
+        var out = Data(count: bgra.count / 2)
+        for i in 0..<(bgra.count / 4) {
+            let b = Double(bgra[i * 4]), g = Double(bgra[i * 4 + 1]), r = Double(bgra[i * 4 + 2])
+            out[i * 2] = UInt8(min(max(0.114 * b + 0.587 * g + 0.299 * r, 0), 255))
+            out[i * 2 + 1] = bgra[i * 4 + 3]
+        }
+        return out
+    }
+
     private static func lzfseEncode(_ raw: Data) -> Data? {
         let capacity = raw.count + 4096
         var out = Data(count: capacity)
@@ -1301,11 +1311,27 @@ enum AssetsCarPatcher {
 
         guard let lightBGRA = renderedBGRA(light, pixels: 1024, opaqueBackground: .white) else { return nil }
         let tinted = ga8(fromBGRA: darkBGRA)
-        let wanted: [Int: (raw: Data, bytesPerRow: Int, pixelFormat: String, flags: UInt8)] = [
-            appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA", 3),
-            appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA", 1),
-            appearances["ISAppearanceTintable"] ?? 10: (tinted, 2048, " 8AG", 1)
-        ]
+        // Catalogs whose only icon is GA8 rely on system auto-dark from
+        // that single rendition; keep that proven shape.
+        var hasDark = false, anyIsGA8 = false
+        for entry in bom.treeEntries("RENDITIONS") {
+            guard entry.key.count >= tokenCount * 2,
+                  le16(entry.key, identifierPos * 2) == iconIdentifier,
+                  let old = bom.block(entry.valueBlock), old.count >= 28,
+                  le32(old, 12) == 1024, le16(old, 36) == 12 else { continue }
+            let appearance = le16(entry.key, appearancePos * 2)
+            if appearance == (appearances["UIAppearanceDark"] ?? 1) { hasDark = true }
+            if appearance == (appearances["UIAppearanceAny"] ?? 0),
+               String(data: old.subdata(in: 24..<28), encoding: .ascii) == " 8AG" { anyIsGA8 = true }
+        }
+        let ga8Only = anyIsGA8 && !hasDark
+        let wanted: [Int: (raw: Data, bytesPerRow: Int, pixelFormat: String, flags: UInt8)] = ga8Only
+            ? [appearances["UIAppearanceAny"] ?? 0: (ga8Luminance(fromBGRA: lightBGRA), 2048, " 8AG", 3)]
+            : [
+                appearances["UIAppearanceAny"] ?? 0: (lightBGRA, 4096, "BGRA", 3),
+                appearances["UIAppearanceDark"] ?? 1: (darkBGRA, 4096, "BGRA", 1),
+                appearances["ISAppearanceTintable"] ?? 10: (tinted, 2048, " 8AG", 1)
+            ]
 
         var replacements: [Int: Data] = [:]
         var appendedBlocks: [Data] = []
@@ -1335,7 +1361,7 @@ enum AssetsCarPatcher {
         // generation. Insert Dark/Tinted renditions cloned from Any.
         let darkID = appearances["UIAppearanceDark"] ?? 1
         let tintedID = appearances["ISAppearanceTintable"] ?? 10
-        if !patchedAppearances.contains(darkID), !anyRecords.isEmpty,
+        if !ga8Only, !patchedAppearances.contains(darkID), !anyRecords.isEmpty,
            let renditionsVar = bom.vars["RENDITIONS"],
            let renditionsDesc = bom.block(renditionsVar), renditionsDesc.count >= 21,
            let appearanceVar = bom.vars["APPEARANCEKEYS"],
@@ -1438,7 +1464,7 @@ enum AssetsCarPatcher {
         }
         // Require at least light + dark; tinted is best-effort.
         guard patchedAppearances.contains(appearances["UIAppearanceAny"] ?? 0),
-              patchedAppearances.contains(appearances["UIAppearanceDark"] ?? 1) else { return nil }
+              ga8Only || patchedAppearances.contains(appearances["UIAppearanceDark"] ?? 1) else { return nil }
 
         // Rebuild BOM preserving block ids, vars and untouched blocks.
         var body = Data(count: 512)
